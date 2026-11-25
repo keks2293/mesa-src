@@ -9,6 +9,9 @@
 
 #include "tu_image.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #include "drm-uapi/drm_fourcc.h"
 
 #include "util/format/u_format.h"
@@ -128,13 +131,6 @@ tu_is_r8g8(enum pipe_format format)
 {
    return (util_format_get_blocksize(format) == 2) &&
           (util_format_get_nr_components(format) == 2);
-}
-
-static bool
-tu_is_r8g8_compatible(enum pipe_format format)
-{
-   return (util_format_get_blocksize(format) == 2) &&
-          !util_format_is_depth_or_stencil(format);
 }
 
 uint64_t
@@ -432,55 +428,6 @@ ubwc_possible(struct tu_device *device,
    return true;
 }
 
-/* R8G8 have a different block width/height and height alignment from other
- * formats that would normally be compatible (like R16), and so if we are
- * trying to, for example, sample R16 as R8G8 we need to demote to linear.
- */
-static bool
-format_list_reinterprets_r8g8_r16(enum pipe_format format, const VkImageFormatListCreateInfo *fmt_list)
-{
-   /* Check if it's actually a 2-cpp color format. */
-   if (!tu_is_r8g8_compatible(format))
-      return false;
-
-   /* If there's no format list, then the app may reinterpret to any compatible
-    * format.
-    */
-   if (!fmt_list || !fmt_list->viewFormatCount)
-      return true;
-
-   bool has_r8g8 = false;
-   bool has_non_r8g8 = false;
-   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
-      enum pipe_format format =
-         vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
-      if (tu_is_r8g8(format))
-         has_r8g8 = true;
-      else
-         has_non_r8g8 = true;
-   }
-   return has_r8g8 && has_non_r8g8;
-}
-
-static bool
-format_list_has_swaps(const VkImageFormatListCreateInfo *fmt_list)
-{
-   /* If there's no format list, then the app may reinterpret to any compatible
-    * format, and presumably one would have the swap set.
-    */
-   if (!fmt_list || !fmt_list->viewFormatCount)
-      return true;
-
-   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
-      enum pipe_format format =
-         vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
-
-      if (tu6_format_texture(format, TILE6_LINEAR, false).swap)
-         return true;
-   }
-   return false;
-}
-
 static bool
 format_list_has_uncompressed_format(
    const VkImageFormatListCreateInfo *fmt_list)
@@ -598,10 +545,14 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
     * Depth and stencil formats cannot be reintepreted as another format, and
     * cannot be linear with sysmem rendering, so don't fall back for those.
     *
-    * TODO:
-    * - if the fmt_list contains only formats which are swapped, but compatible
-    *   with each other (B8G8R8A8_UNORM and B8G8R8A8_UINT for example), then
-    *   tiling is still possible
+    * A list which is swapped but describes the stored words the same way
+    * (B8G8R8A8_UNORM together with B8G8R8A8_UINT, say) does keep the tiled
+    * layout: one layout describes every format of such a list, and one which
+    * does not is demoted to linear.  Both of those are decided by
+    * tu6_mutable_format_list_forces_linear(), which is also what the format
+    * query asks, so that the two cannot disagree about a create; without a
+    * list it answers for the compatibility class of the base format, the set
+    * of formats the application would have been allowed to name.
     */
    if ((pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
        !vk_format_is_depth_or_stencil(image->vk.format)) {
@@ -612,8 +563,9 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
          bool mutable_ubwc_fc = device->physical_device->info->props.ubwc_all_formats_compatible;
 
          /* NV12 uses a special compression scheme for the Y channel which
-          * doesn't support reinterpretation. We have to fall back to linear
-          * always.
+          * doesn't support reinterpretation. We have to drop the compression,
+          * while the layout of the first plane is an ordinary 8-bit one and
+          * stays tiled.
           */
          if (pCreateInfo->format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) {
             if (ubwc_enabled) {
@@ -626,7 +578,6 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
                   fmt_list ? "present" : "missing");
             }
             ubwc_enabled = false;
-            force_linear_tile = true;
          } else if (!mutable_ubwc_fc) {
             if (ubwc_enabled) {
                if (fmt_list && fmt_list->viewFormatCount == 2) {
@@ -650,10 +601,9 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
                ubwc_enabled = false;
             }
 
-            bool r8g8_r16 = format_list_reinterprets_r8g8_r16(vk_format_to_pipe_format(image->vk.format), fmt_list);
-            bool fmt_list_has_swaps = format_list_has_swaps(fmt_list);
-
-            if (r8g8_r16 || fmt_list_has_swaps) {
+            if (tu6_mutable_format_list_forces_linear(
+                   device->physical_device->info, image->vk.format,
+                   fmt_list)) {
                ubwc_enabled = false;
                force_linear_tile = true;
             }
@@ -736,11 +686,16 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
       tile_mode = TILE6_LINEAR;
    }
 
-   /* We cannot support sparse residency with linear images, it should've been
-    * rejected.
+   /* We cannot support sparse residency with linear images.  The sparse
+    * bookkeeping addresses the tiled layout, so a linear image created with
+    * SPARSE_RESIDENCY silently reads and writes the wrong places instead of
+    * failing, and the format query cannot see the format list which demoted
+    * us to linear.  Refuse the create.
     */
-   assert(!(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
-          tile_mode == TILE6_3);
+   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
+      if (tile_mode != TILE6_3)
+         return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+   }
 
    for (uint32_t i = 0; i < tu6_plane_count(image->vk.format); i++) {
       struct fdl_layout *layout = &image->layout[i];
@@ -870,6 +825,48 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
       image->subsampled_metadata_offset = align64(image->total_size, 16);
       image->total_size = image->subsampled_metadata_offset +
          image->vk.array_layers * sizeof(struct tu_subsampled_metadata);
+   }
+
+   /* exp-14 (turnip-patches-en experiments): image inventory for the UBWC
+    * gate - NOT FOR SHIP, remove from the tree after the run. One line per
+    * created image so that a single 60-70 s game run shows which share of
+    * allocated bytes ends up ubwc / tiled / linear, and why (BC, sparse).
+    * Enabled by TU_IMG_INV=1 in the environment.
+    */
+   if (getenv("TU_IMG_INV")) {
+      const VkImageFormatListCreateInfo *fl =
+         vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+      char lbuf[200];
+      size_t off = 0;
+      lbuf[0] = '\0';
+      if (fl) {
+         for (uint32_t i = 0; i < fl->viewFormatCount && off < sizeof(lbuf) - 32; i++) {
+            VkFormat f = fl->pViewFormats[i];
+            if (f == VK_FORMAT_UNDEFINED)
+               continue;
+            int n = snprintf(lbuf + off, sizeof(lbuf) - off, "%s%s",
+                             off ? "," : "",
+                             util_format_name(vk_format_to_pipe_format(f)));
+            if (n > 0)
+               off += (size_t)n;
+         }
+      }
+      fprintf(stderr,
+              "TU_IMG_INV fmt=%s vkfmt=%s %ux%ux%u mip=%u arr=%u samples=%u "
+              "usage=0x%llx flags=0x%llx tile=%s ubwc=%d mutable=%d size=%llu "
+              "app_tiling=%d tiling_possible=%d listn=%u list=%s\n",
+              util_format_name(image->layout[0].format),
+              util_format_name(vk_format_to_pipe_format(pCreateInfo->format)),
+              image->vk.extent.width, image->vk.extent.height,
+              image->vk.extent.depth, image->vk.mip_levels,
+              image->vk.array_layers, image->vk.samples,
+              (unsigned long long)image->vk.usage,
+              (unsigned long long)image->vk.create_flags,
+              image->layout[0].tile_mode == TILE6_LINEAR ? "linear" : "tiled",
+              image->layout[0].ubwc, is_mutable,
+              (unsigned long long)image->total_size,
+              (int)pCreateInfo->tiling, (int)tiling_possible(image->vk.format),
+              fl ? fl->viewFormatCount : 0u, lbuf);
    }
 
    return VK_SUCCESS;

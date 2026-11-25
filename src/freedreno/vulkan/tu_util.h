@@ -473,6 +473,19 @@ tu6_pack_border_color(struct bcolor_entry *bcolor, const VkClearColorValue *val,
 void
 tu_dbg_log_gmem_load_store_skips(struct tu_device *device);
 
+/* Diagnostic for the render-mode question (journal 40.15, queue 22): the reason a
+ * render pass was put in sysmem or gmem is recorded in
+ * tu_cmd_buffer::state.rp.force_render_mode_reason and never printed. These count
+ * passes per verdict/reason and print a histogram once per second, gated by
+ * TU_DBG_RM_HIST=1 so that no TU_DEBUG bit changes meaning. Experiment-only:
+ * experiments/exp-24-render-mode-histogram.patch.
+ */
+void
+tu_dbg_note_render_mode(bool sysmem, bool binned, const char *reason);
+
+void
+tu_dbg_log_render_mode_histogram(void);
+
 #define perf_debug(device, fmt, ...) do {                               \
    if (TU_DEBUG(PERF))                                                  \
       mesa_log(MESA_LOG_WARN, (MESA_LOG_TAG), (fmt), ##__VA_ARGS__);    \

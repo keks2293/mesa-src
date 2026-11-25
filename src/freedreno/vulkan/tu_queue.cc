@@ -436,6 +436,9 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    if (TU_DEBUG(LOG_SKIP_GMEM_OPS))
       tu_dbg_log_gmem_load_store_skips(device);
 
+   /* same once-per-second slot, own gate (TU_DBG_RM_HIST=1) */
+   tu_dbg_log_render_mode_histogram();
+
    pthread_mutex_lock(&device->submit_mutex);
 
    struct tu_cmd_buffer **cmd_buffers =

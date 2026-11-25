@@ -97,6 +97,326 @@ tu6_mutable_format_list_ubwc_compatible(const struct fd_dev_info *info,
    return true;
 }
 
+static bool
+tu_is_r8g8(enum pipe_format format)
+{
+   return (util_format_get_blocksize(format) == 2) &&
+          (util_format_get_nr_components(format) == 2);
+}
+
+static bool
+tu_is_r8g8_compatible(enum pipe_format format)
+{
+   return (util_format_get_blocksize(format) == 2) &&
+          !util_format_is_depth_or_stencil(format);
+}
+
+bool
+tu6_format_list_has_swaps(const VkImageFormatListCreateInfo *fmt_list)
+{
+   /* If there's no format list, then the app may reinterpret to any compatible
+    * format, and presumably one would have the swap set.
+    */
+   if (!fmt_list || !fmt_list->viewFormatCount)
+      return true;
+
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      enum pipe_format format =
+         vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
+
+      if (tu6_format_texture(format, TILE6_LINEAR, false).swap)
+         return true;
+   }
+   return false;
+}
+
+/* R8G8 have a different block width/height and height alignment from other
+ * formats that would normally be compatible (like R16), and so if we are
+ * trying to, for example, sample R16 as R8G8 we need to demote to linear.
+ */
+bool
+tu6_format_list_reinterprets_r8g8_r16(
+   enum pipe_format format, const VkImageFormatListCreateInfo *fmt_list)
+{
+   /* Check if it's actually a 2-cpp color format. */
+   if (!tu_is_r8g8_compatible(format))
+      return false;
+
+   /* If there's no format list, then the app may reinterpret to any compatible
+    * format.
+    */
+   if (!fmt_list || !fmt_list->viewFormatCount)
+      return true;
+
+   bool has_r8g8 = false;
+   bool has_non_r8g8 = false;
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      enum pipe_format view_format =
+         vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
+      if (tu_is_r8g8(view_format))
+         has_r8g8 = true;
+      else
+         has_non_r8g8 = true;
+   }
+   return has_r8g8 && has_non_r8g8;
+}
+
+/* Formats which are swapped but only differ in how the very same bits are
+ * interpreted (B8G8R8A8_UNORM together with B8G8R8A8_UINT, say) describe a
+ * single layout: the swap is applied when a view is sampled, using the
+ * view's own format, not when the image is stored.  The comparison therefore
+ * has to be about the interpretation of the stored words - channel order,
+ * channel and block size, shape of the block - and not about the hardware
+ * swap, which R8G8B8A8 and B8G8R8A8 share.  Those two are not
+ * reinterpretations of each other, a list mixing them still has to fall back
+ * to linear.
+ *
+ * A format with a single channel has no channel order for two views to
+ * disagree about: R32_UINT reads the stored word as it is, however that word
+ * was written.  Such a format must not by itself push the list to linear; it
+ * only has to agree on the texel block, because the tiled layout is a
+ * function of the block size alone (fd6_layout.c: layout->cpp =
+ * util_format_get_blocksize()).
+ *
+ * The list this buys is the one vkd3d builds for a typeless BGRA8 resource
+ * created with D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: the D3D11 typed
+ * UAV load rule (vkd3d-proton resource.c:393-401) appends R32{U,I,F} to every
+ * 32-bit typeless format.  On the stock check that list went linear, because
+ * B8G8R8A8 carries the WXYZ swap and R32 does not - but on the tiled layout
+ * fd6_pipe2swap() hands WZYX to *every* format that is not is_mutable
+ * (fd6_format_table.c:396), so that difference has no representation there
+ * and cannot be what demotes the image.
+ *
+ * The lists that must keep going to linear are unaffected: {BGRA8, RGBA8}
+ * (two multi-channel formats, opposite channel order) and NV12.
+ */
+bool
+tu6_format_list_swaps_are_uniform(const VkImageFormatListCreateInfo *fmt_list)
+{
+   if (!fmt_list || fmt_list->viewFormatCount < 2)
+      return false;
+
+   /* The reference for everything about channel order is the first format
+    * in the list that has a channel order at all.
+    */
+   enum pipe_format ref_format = PIPE_FORMAT_NONE;
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      VkFormat vk_format = fmt_list->pViewFormats[i];
+
+      /* Layouts we don't model here (depth/stencil, compressed, multi-planar)
+       * are not something a description comparison can speak about.
+       */
+      if (vk_format_is_depth_or_stencil(vk_format) ||
+          vk_format_is_compressed(vk_format) ||
+          vk_format_get_plane_count(vk_format) > 1)
+         return false;
+
+      if (util_format_description(vk_format_to_pipe_format(vk_format))
+              ->nr_channels > 1) {
+         ref_format = vk_format_to_pipe_format(vk_format);
+         break;
+      }
+   }
+
+   /* Nothing in the list has more than one channel, so nothing in it can
+    * disagree about the order of the channels of a stored word.
+    */
+   if (ref_format == PIPE_FORMAT_NONE)
+      return true;
+
+   const struct util_format_description *ref =
+      util_format_description(ref_format);
+   enum a3xx_color_swap swap =
+      tu6_format_texture(ref_format, TILE6_LINEAR, false).swap;
+
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      enum pipe_format format = vk_format_to_pipe_format(fmt_list->pViewFormats[i]);
+      const struct util_format_description *desc =
+         util_format_description(format);
+
+      if (desc->block.bits != ref->block.bits ||
+          desc->block.width != ref->block.width ||
+          desc->block.height != ref->block.height)
+         return false;
+
+      /* A single channel has no channel order to disagree about. */
+      if (desc->nr_channels < 2)
+         continue;
+
+      if (desc->nr_channels != ref->nr_channels ||
+          tu6_format_texture(format, TILE6_LINEAR, false).swap != swap)
+         return false;
+
+      /* The swizzle is what says which channel of the stored word ends up
+       * where, so it is what tells B8G8R8A8 (Z,Y,X,W) and R8G8B8A8 (X,Y,Z,W)
+       * apart.
+       */
+      for (unsigned c = 0; c < 4; c++) {
+         if (desc->swizzle[c] != ref->swizzle[c] ||
+             desc->channel[c].size != ref->channel[c].size)
+            return false;
+      }
+   }
+
+   return true;
+}
+
+/* The formats an image created with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT and no
+ * VkImageFormatListCreateInfo may still be viewed as: every color format with
+ * the same texel block, i.e. the same number of bits per block and the same
+ * block shape.  That is the rule the spec uses for the compatibility class of
+ * an uncompressed color format ("occupies the same number of bits per texel
+ * block"), and here it is deliberately a superset of it: a superset can only
+ * make the answer more conservative, and it lets the driver answer without
+ * carrying a copy of the format table.
+ *
+ * The block is what the question is asked about: the tiled layout is a
+ * function of it (fd6_layout.c: layout->cpp = util_format_get_blocksize()), so
+ * a format outside the block class can never describe the same memory.  What
+ * is left inside the class is the channel order, which is exactly what
+ * tu6_format_list_has_swaps() and tu6_format_list_swaps_are_uniform() compare.
+ *
+ * Only formats the driver can actually use are counted.  A view is either
+ * sampled or written, and block-compressed formats are texture-only in
+ * fd6_format_table.c (_T_ leaves rb = NONE), so both tables have to be
+ * consulted: with fd6_color_format() alone every BC format drops out of its
+ * own class and BC loses the tiling for no reason.
+ *
+ * Returns 0 when the base format has no layout of its own (depth, stencil,
+ * multi-planar) and when the class does not fit into max; the caller then keeps
+ * the conservative answer which is given for a missing list.
+ */
+static unsigned
+mutable_compat_class(VkFormat format, VkFormat *list, unsigned max)
+{
+   enum pipe_format base = vk_format_to_pipe_format(format);
+
+   if (base == PIPE_FORMAT_NONE || vk_format_get_plane_count(format) > 1 ||
+       util_format_is_depth_or_stencil(base))
+      return 0;
+
+   const struct util_format_description *base_desc =
+      util_format_description(base);
+   const bool base_compressed = util_format_is_compressed(base);
+
+   if (!base_compressed && base_desc->layout != UTIL_FORMAT_LAYOUT_PLAIN)
+      return 0;
+
+   unsigned n = 0;
+   for (unsigned p = 0; p < PIPE_FORMAT_COUNT; p++) {
+      enum pipe_format f = (enum pipe_format) p;
+      const struct util_format_description *desc;
+
+      if (f == PIPE_FORMAT_NONE || util_format_is_depth_or_stencil(f))
+         continue;
+
+      if (fd6_color_format(f, TILE6_LINEAR) == FMT6_NONE &&
+          fd6_texture_format(f, TILE6_LINEAR, false) == FMT6_NONE)
+         continue;
+
+      desc = util_format_description(f);
+      if (!desc)
+         continue;
+
+      if (util_format_is_compressed(f) != base_compressed ||
+          desc->block.bits != base_desc->block.bits ||
+          desc->block.width != base_desc->block.width ||
+          desc->block.height != base_desc->block.height)
+         continue;
+
+      VkFormat vk_format = vk_format_from_pipe_format(f);
+      if (vk_format == VK_FORMAT_UNDEFINED)
+         continue;
+
+      if (n == max)
+         return 0;
+
+      list[n++] = vk_format;
+   }
+
+   return n;
+}
+
+/* The formats whose layout an image has to describe: the list the application
+ * passed, or the compatibility class of its base format when it passed none.
+ * NULL when neither answers the question, which is the worst case the
+ * predicates were written for.
+ *
+ * The compression is not asked here: it is a property of the format that is
+ * actually used, so an image without a list has no answer and loses UBWC
+ * whichever class its base format belongs to.  Only the layout is a property
+ * of the block, and therefore decidable without the list.
+ */
+static const VkImageFormatListCreateInfo *
+mutable_views(VkFormat format, const VkImageFormatListCreateInfo *fmt_list,
+              VkFormat *compat_list, unsigned compat_max,
+              VkImageFormatListCreateInfo *compat_info)
+{
+   if (fmt_list)
+      return fmt_list;
+
+   unsigned n = mutable_compat_class(format, compat_list, compat_max);
+   if (!n)
+      return NULL;
+
+   compat_info->sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+   compat_info->pNext = NULL;
+   compat_info->viewFormatCount = n;
+   compat_info->pViewFormats = compat_list;
+
+   return compat_info;
+}
+
+bool
+tu6_mutable_format_list_forces_linear(const struct fd_dev_info *info,
+                                      VkFormat format,
+                                      const VkImageFormatListCreateInfo *fmt_list)
+{
+   /* A list we already consider compatible keeps the tiled layout.  This is
+    * the same call tu_image_init() makes before it asks anything else, and it
+    * is made with the list of the application, not with its compatibility
+    * class: whether the members of a class share a UBWC compatibility type is
+    * not a question about compression, because the compression follows the
+    * format a view actually uses.
+    */
+   if (tu6_mutable_format_list_ubwc_compatible(info, fmt_list))
+      return false;
+
+   /* Depth and stencil images are not mutable as far as we are concerned,
+    * tu_image_init() leaves their layout alone.
+    */
+   if (vk_format_is_depth_or_stencil(format))
+      return false;
+
+   /* NV12 loses the compression, not the tiling: the Y channel is compressed
+    * in a way that doesn't survive reinterpretation, while the layout of the
+    * first plane is an ordinary 8-bit one (patch 0009).  Its class is empty,
+    * because a multi-planar base has no layout of its own, so answering this
+    * with the predicates below would give the worst case and demote it.
+    */
+   if (format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)
+      return false;
+
+   /* Parts which claim every format is reinterpretable keep the tiled layout
+    * and flag the descriptor instead, they never take the linear fallback.
+    */
+   if (info->props.ubwc_all_formats_compatible)
+      return false;
+
+   VkFormat compat_list[64];
+   VkImageFormatListCreateInfo compat_info;
+   const VkImageFormatListCreateInfo *views =
+      mutable_views(format, fmt_list, compat_list, ARRAY_SIZE(compat_list),
+                    &compat_info);
+
+   if (tu6_format_list_reinterprets_r8g8_r16(vk_format_to_pipe_format(format),
+                                             views))
+      return true;
+
+   return tu6_format_list_has_swaps(views) &&
+          !tu6_format_list_swaps_are_uniform(views);
+}
+
 bool
 tu_format_linear_filtering_supported(struct tu_physical_device *physical_device,
                                      VkFormat vk_format)
@@ -607,6 +927,20 @@ tu_get_image_format_properties(
           !tiling_possible(info->format) ||
           (info->usage & VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT))
          return tu_image_unsupported_format(pImageFormatProperties);
+
+      /* Same for a mutable image whose format list demotes it to linear: the
+       * create is refused (see tu_image_init()), so don't advertise the
+       * combination here either.  A query without a format list cannot know
+       * this, and stays as it is.
+       */
+      if (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+         const VkImageFormatListCreateInfo *format_list =
+            vk_find_struct_const(info->pNext,
+                                 IMAGE_FORMAT_LIST_CREATE_INFO);
+         if (tu6_mutable_format_list_forces_linear(physical_device->info,
+                                                    info->format, format_list))
+            return tu_image_unsupported_format(pImageFormatProperties);
+      }
    }
 
    if (info->type != VK_IMAGE_TYPE_2D &&

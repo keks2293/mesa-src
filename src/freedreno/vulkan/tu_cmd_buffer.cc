@@ -4195,7 +4195,16 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
 
    tu_autotune::rp_ctx_t rp_ctx = NULL;
-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
+   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
+
+   /* Diagnostic only (TU_DBG_RM_HIST=1): record the verdict, whether HW binning
+    * would be used, and the reason string the driver keeps for itself.  The
+    * ask is the same one the real path asks, in the same order.
+    */
+   tu_dbg_note_render_mode(sysmem, !sysmem && use_hw_binning(cmd_buffer),
+                           cmd_buffer->state.rp.force_render_mode_reason);
+
+   if (sysmem)
       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
    else
       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);

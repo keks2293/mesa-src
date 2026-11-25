@@ -15,6 +15,8 @@
 
 #include "common/freedreno_stompable_regs.h"
 /* for fd_get_driver/device_uuid() */
+#include <stdlib.h>
+#include <string.h>
 #include "util/cache_ops.h"
 #include "util/disk_cache.h"
 #include "util/driconf.h"
@@ -491,8 +493,15 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->shaderInt16 = true;
    features->sparseBinding = pdevice->has_sparse;
    features->sparseResidencyBuffer = pdevice->has_sparse_prr;
-   features->sparseResidencyImage2D = pdevice->has_sparse_prr &&
-      pdevice->info->props.ubwc_all_formats_compatible;
+   /* Sparse residency has nothing to do with UBWC: ubwc_possible() rejects
+    * SPARSE_RESIDENCY unconditionally, because an unbound block may still
+    * hold fast-clear data, so a sparse image is always tiled and never
+    * compressed.  Requiring ubwc_all_formats_compatible here (which is only
+    * claimed for parts whose tiled layout can reinterpret any format at
+    * all) therefore says nothing about sparse support, it only hid the
+    * sparse machinery on the parts which do have it.
+    */
+   features->sparseResidencyImage2D = pdevice->has_sparse_prr;
    features->sparseResidency2Samples = features->sparseResidencyImage2D;
    features->sparseResidency4Samples = features->sparseResidencyImage2D;
    features->sparseResidency8Samples = features->sparseResidencyImage2D;
@@ -1704,6 +1713,112 @@ static const VkQueueFamilyProperties tu_sparse_queue_family_properties = {
    .minImageTransferGranularity = { 1, 1, 1 },
 };
 
+/**
+ * TU_FORCE_PROPS - forcibly raises the boolean fd6_gpu_info flags that are
+ * missing from the device table.
+ *
+ * Why: the values in freedreno_devices.py are observations of the Qualcomm
+ * blob for a specific chip, not a generational split. So it is unknown
+ * whether our chip supports what is only declared for a neighbour (e.g. a750
+ * in a7xx_gen3 has load_shader_consts_via_preamble and has_generic_clear,
+ * while our a740 in a7xx_gen2 does not). The override lets one test such a
+ * hypothesis with a single rebuild instead of one rebuild per flag.
+ *
+ * The value is a comma-separated list of names; unknown names are reported
+ * in the log. Everything that applied is printed too, so the log shows that
+ * the flag was actually taken into account rather than silently ignored.
+ *
+ * TU_MAX_DRAW_STATES is handled separately: it is a number, not a flag.
+ *
+ * IMPORTANT: the override is not validated by anything. A wrong flag causes
+ * visual corruption or a GPU hang. Correctness is verified by the tests
+ * (scripts/run-test.sh), not by this code.
+ */
+static void
+tu_force_props(struct fd_dev_info *info)
+{
+   const char *mds = getenv("TU_MAX_DRAW_STATES");
+   if (mds) {
+      info->props.max_draw_states = strtoul(mds, NULL, 0);
+      mesa_logi("TU_MAX_DRAW_STATES: max_draw_states = %u",
+                info->props.max_draw_states);
+   }
+
+   const char *force = getenv("TU_FORCE_PROPS");
+   if (!force)
+      return;
+
+   struct {
+      const char *name;
+      bool *val;
+   } flags[] = {
+      { "load_shader_consts_via_preamble",
+        &info->props.load_shader_consts_via_preamble },
+      { "load_inline_uniforms_via_preamble_ldgk",
+        &info->props.load_inline_uniforms_via_preamble_ldgk },
+      { "has_generic_clear", &info->props.has_generic_clear },
+      { "has_gmem_vpc_attr_buf", &info->props.has_gmem_vpc_attr_buf },
+      { "ubwc_all_formats_compatible",
+        &info->props.ubwc_all_formats_compatible },
+      { "has_compliant_dp4acc", &info->props.has_compliant_dp4acc },
+      { "has_persistent_counter", &info->props.has_persistent_counter },
+      { "has_abs_bin_mask", &info->props.has_abs_bin_mask },
+      { "ubwc_coherency_quirk", &info->props.ubwc_coherency_quirk },
+      { "enable_tp_ubwc_flag_hint",
+        &info->props.enable_tp_ubwc_flag_hint },
+   };
+
+   char *buf = strdup(force);
+   if (!buf)
+      return;
+
+   for (char *item = strtok(buf, ","); item; item = strtok(NULL, ",")) {
+      bool found = false;
+
+      /* Quirks are bitfields in info->quirks, their address cannot be
+       * taken, so they live outside the props table. In Mesa 26 the same
+       * flags lived in props: cs_lock_unlock_quirk and
+       * r8g8_faulty_fast_clear_quirk; in Mesa 27 these are QCTDD quirks. */
+      if (!strcmp(item, "QCTDD08407086_cs_lock_unlock")) {
+         info->quirks.QCTDD08407086_cs_lock_unlock = true;
+         found = true;
+      } else if (!strcmp(item, "QCTDD12766770_r8g8_fc_alignment")) {
+         info->quirks.QCTDD12766770_r8g8_fc_alignment = true;
+         found = true;
+      } else {
+         for (unsigned i = 0; i < ARRAY_SIZE(flags); i++) {
+            if (strcmp(item, flags[i].name))
+               continue;
+
+            *flags[i].val = true;
+
+            /* VPC in GMEM without buffer sizes is useless: the cache is not
+             * allocated, while accesses go by a zero size. We substitute the
+             * a750 (a7xx_gen3) values if not set explicitly, and say so.
+             */
+            if (!strcmp(item, "has_gmem_vpc_attr_buf")) {
+               if (!info->props.sysmem_vpc_attr_buf_size)
+                  info->props.sysmem_vpc_attr_buf_size = 0x20000;
+               if (!info->props.gmem_vpc_attr_buf_size)
+                  info->props.gmem_vpc_attr_buf_size = 0xc000;
+               mesa_logi("TU_FORCE_PROPS: vpc_attr_buf_size sysmem=0x%x gmem=0x%x",
+                         info->props.sysmem_vpc_attr_buf_size,
+                         info->props.gmem_vpc_attr_buf_size);
+            }
+
+            mesa_logi("TU_FORCE_PROPS: %s", flags[i].name);
+            found = true;
+            break;
+         }
+      }
+
+      if (!found)
+         mesa_logw("TU_FORCE_PROPS: unknown flag '%s'", item);
+   }
+
+   free(buf);
+}
+
 VkResult
 tu_physical_device_init(struct tu_physical_device *device,
                         struct tu_instance *instance)
@@ -1718,8 +1833,10 @@ tu_physical_device_init(struct tu_physical_device *device,
                                device->dev_id.chip_id, device->dev_id.gpu_id);
    }
 
-   const struct fd_dev_info info = fd_dev_info(&device->dev_id);
+   struct fd_dev_info info = fd_dev_info(&device->dev_id);
    assert(info.chip);
+
+   tu_force_props(&info);
 
    /* Print a suffix if raytracing is disabled by the SW fuse, in an attempt
     * to avoid confusion when apps don't work.

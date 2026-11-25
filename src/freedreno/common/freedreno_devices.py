@@ -829,6 +829,16 @@ a7xx_gen2 = GPUProps(
         has_implicit_fragface_fragcoord_ij_linear = True,
         has_resbase = True,
 
+        # Generic clear (event record instead of cp_blit) and the limiting
+        # quirk are enabled as a pair: the quirk alone does nothing (outer
+        # && in use_generic_clear_for_image_clear), and without it R8G8
+        # clears down the generic path give a GPU fault (fast-clear + sizes
+        # like 960x540 + GMEM renderpass, tu_clear_blit.cc). Measurements
+        # 30.09.2026: vkmark vertex/shading/texture -61..-65%, RE4 0% (median
+        # 12.4 matched, n=77), no frame divergence. See docs/analysis.md §15.
+        has_generic_clear = True,
+        QCTDD12766770 = True,
+
         QCTDD08049535 = True,
         QCTDD08901551 = True,
         QCTDD08517960 = True,
@@ -1518,6 +1528,7 @@ add_gpus([
 add_gpus([
         GPUId(chip_id=0xffff44050000, name="Adreno (TM) 830"),
         GPUId(chip_id=0xffff44050001, name="Adreno (TM) 830v1"),
+        GPUId(chip_id=0x44050000, name="Adreno (TM) 830"), # KGSL
         GPUId(chip_id=0x44050001, name="Adreno (TM) 830"), # KGSL
         GPUId(chip_id=0x44050100, name="Adreno (TM) 831"), # KGSL
     ], A6xxGPUInfo(
