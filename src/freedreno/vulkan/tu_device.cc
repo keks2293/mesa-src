@@ -9,19 +9,14 @@
 
 #include "tu_device.h"
 
-#ifdef MAJOR_IN_MKDEV
-#include <sys/mkdev.h>
-#endif
-#ifdef MAJOR_IN_SYSMACROS
-#include <sys/sysmacros.h>
-#endif
-
 #include "drm-uapi/drm_fourcc.h"
 #include "git_sha1.h"
 #include "perfcntrs/freedreno_perfcntr.h"
 
 #include "common/freedreno_stompable_regs.h"
 /* for fd_get_driver/device_uuid() */
+#include <stdlib.h>
+#include <string.h>
 #include "util/cache_ops.h"
 #include "util/disk_cache.h"
 #include "util/driconf.h"
@@ -339,6 +334,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_descriptor_buffer = true,
       .EXT_descriptor_indexing = true,
       .EXT_device_address_binding_report = true,
+      .EXT_device_generated_commands = true,
       .EXT_device_memory_report = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
@@ -441,7 +437,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .QCOM_rotated_copy_commands = true,
       .VALVE_buffer_device_address_allocation_alignment =
          device->has_iova_align,
-      .VALVE_fragment_density_map_layered = device->info->props.has_hw_multiview,
+      .VALVE_fragment_density_map_layered = true,
       .VALVE_mutable_descriptor_type = true,
    } };
 }
@@ -498,8 +494,15 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->shaderInt16 = true;
    features->sparseBinding = pdevice->has_sparse;
    features->sparseResidencyBuffer = pdevice->has_sparse_prr;
-   features->sparseResidencyImage2D = pdevice->has_sparse_prr &&
-      pdevice->info->props.ubwc_all_formats_compatible;
+   /* Sparse residency has nothing to do with UBWC: ubwc_possible() rejects
+    * SPARSE_RESIDENCY unconditionally, because an unbound block may still
+    * hold fast-clear data, so a sparse image is always tiled and never
+    * compressed.  Requiring ubwc_all_formats_compatible here (which is only
+    * claimed for parts whose tiled layout can reinterpret any format at
+    * all) therefore says nothing about sparse support, it only hid the
+    * sparse machinery on the parts which do have it.
+    */
+   features->sparseResidencyImage2D = pdevice->has_sparse_prr;
    features->sparseResidency2Samples = features->sparseResidencyImage2D;
    features->sparseResidency4Samples = features->sparseResidencyImage2D;
    features->sparseResidency8Samples = features->sparseResidencyImage2D;
@@ -577,7 +580,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->vulkanMemoryModel                   = true;
    features->vulkanMemoryModelDeviceScope        = true;
    features->vulkanMemoryModelAvailabilityVisibilityChains = true;
-   features->shaderOutputViewportIndex           = pdevice->info->props.has_hw_multiview;
+   features->shaderOutputViewportIndex           = true;
    features->shaderOutputLayer                   = true;
    features->subgroupBroadcastDynamicId          = true;
 
@@ -736,6 +739,10 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_EXT_device_address_binding_report */
    features->reportAddressBinding = true;
+
+   /* VK_EXT_device_generated_commands */
+   features->deviceGeneratedCommands = true;
+   features->dynamicGeneratedPipelineLayout = true;
 
    /* VK_EXT_device_memory_report */
    features->deviceMemoryReport = true;
@@ -943,7 +950,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->textureBlockMatch = pdevice->vk.supported_extensions.QCOM_image_processing;
 
    /* VK_VALVE_fragment_density_map_layered */
-   features->fragmentDensityMapLayered = pdevice->info->props.has_hw_multiview;
+   features->fragmentDensityMapLayered = true;
 
    /* VK_EXT_dynamic_rendering_unused_attachments */
    features->dynamicRenderingUnusedAttachments = true;
@@ -1412,6 +1419,37 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->sampleLocationSubPixelBits = 4;
    props->variableSampleLocations = true;
 
+   /* VK_EXT_device_generated_commands. Limits follow ANV/RADV where the
+    * hardware does not constrain them; the translator sizes the stream
+    * itself (vkGetGeneratedCommandsMemoryRequirementsEXT), so
+    * maxIndirectSequenceCount is not a promise about memory. Turnip has no
+    * mesh/task shaders, so no MESH/TASK bits; see tu_dgc.cc for which token
+    * types translate.
+    *
+    * The two counts and the two binding stages are about indirect execution
+    * sets, and the driver binds nothing out of one: the EXECUTION_SET token is
+    * refused at layout create and there is no VK_EXT_shader_object, so a set
+    * has no way to be created (see tu_CreateIndirectExecutionSetEXT) and no
+    * way to be used. Saying 0 is what makes that visible to an application
+    * instead of a surprise at draw time; RADV says COMPUTE there because it
+    * does implement the binding for compute sets.
+    */
+   props->maxIndirectPipelineCount = 0;
+   props->maxIndirectShaderObjectCount = 0;
+   props->maxIndirectSequenceCount = 1 << 20; /* spec minimum */
+   props->maxIndirectCommandsTokenCount = 128;
+   props->maxIndirectCommandsTokenOffset = 64 * 1024;
+   props->maxIndirectCommandsIndirectStride = UINT32_MAX;
+   props->supportedIndirectCommandsInputModes =
+      VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT |
+      VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT;
+   props->supportedIndirectCommandsShaderStages =
+      VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
+   props->supportedIndirectCommandsShaderStagesPipelineBinding = 0;
+   props->supportedIndirectCommandsShaderStagesShaderBinding = 0;
+   props->deviceGeneratedCommandsTransformFeedback = false;
+   props->deviceGeneratedCommandsMultiDrawIndirectCount = false;
+
    /* VK_KHR_vertex_attribute_divisor */
    props->maxVertexAttribDivisor = UINT32_MAX;
    props->supportsNonZeroFirstInstance = true;
@@ -1650,8 +1688,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
    };
 
    /* VK_VALVE_fragment_density_map_layered */
-   props->maxFragmentDensityMapLayers =
-      pdevice->info->props.has_hw_multiview ? MAX_VIEWS : 1;
+   props->maxFragmentDensityMapLayers = MAX_VIEWS;
 
    /* VK_QCOM_image_processing */
    props->maxWeightFilterPhases = 1024;
@@ -1712,6 +1749,112 @@ static const VkQueueFamilyProperties tu_sparse_queue_family_properties = {
    .minImageTransferGranularity = { 1, 1, 1 },
 };
 
+/**
+ * TU_FORCE_PROPS - forcibly raises the boolean fd6_gpu_info flags that are
+ * missing from the device table.
+ *
+ * Why: the values in freedreno_devices.py are observations of the Qualcomm
+ * blob for a specific chip, not a generational split. So it is unknown
+ * whether our chip supports what is only declared for a neighbour (e.g. a750
+ * in a7xx_gen3 has load_shader_consts_via_preamble and has_generic_clear,
+ * while our a740 in a7xx_gen2 does not). The override lets one test such a
+ * hypothesis with a single rebuild instead of one rebuild per flag.
+ *
+ * The value is a comma-separated list of names; unknown names are reported
+ * in the log. Everything that applied is printed too, so the log shows that
+ * the flag was actually taken into account rather than silently ignored.
+ *
+ * TU_MAX_DRAW_STATES is handled separately: it is a number, not a flag.
+ *
+ * IMPORTANT: the override is not validated by anything. A wrong flag causes
+ * visual corruption or a GPU hang. Correctness is verified by the tests
+ * (scripts/run-test.sh), not by this code.
+ */
+static void
+tu_force_props(struct fd_dev_info *info)
+{
+   const char *mds = getenv("TU_MAX_DRAW_STATES");
+   if (mds) {
+      info->props.max_draw_states = strtoul(mds, NULL, 0);
+      mesa_logi("TU_MAX_DRAW_STATES: max_draw_states = %u",
+                info->props.max_draw_states);
+   }
+
+   const char *force = getenv("TU_FORCE_PROPS");
+   if (!force)
+      return;
+
+   struct {
+      const char *name;
+      bool *val;
+   } flags[] = {
+      { "load_shader_consts_via_preamble",
+        &info->props.load_shader_consts_via_preamble },
+      { "load_inline_uniforms_via_preamble_ldgk",
+        &info->props.load_inline_uniforms_via_preamble_ldgk },
+      { "has_generic_clear", &info->props.has_generic_clear },
+      { "has_gmem_vpc_attr_buf", &info->props.has_gmem_vpc_attr_buf },
+      { "ubwc_all_formats_compatible",
+        &info->props.ubwc_all_formats_compatible },
+      { "has_compliant_dp4acc", &info->props.has_compliant_dp4acc },
+      { "has_persistent_counter", &info->props.has_persistent_counter },
+      { "has_abs_bin_mask", &info->props.has_abs_bin_mask },
+      { "ubwc_coherency_quirk", &info->props.ubwc_coherency_quirk },
+      { "enable_tp_ubwc_flag_hint",
+        &info->props.enable_tp_ubwc_flag_hint },
+   };
+
+   char *buf = strdup(force);
+   if (!buf)
+      return;
+
+   for (char *item = strtok(buf, ","); item; item = strtok(NULL, ",")) {
+      bool found = false;
+
+      /* Quirks are bitfields in info->quirks, their address cannot be
+       * taken, so they live outside the props table. In Mesa 26 the same
+       * flags lived in props: cs_lock_unlock_quirk and
+       * r8g8_faulty_fast_clear_quirk; in Mesa 27 these are QCTDD quirks. */
+      if (!strcmp(item, "QCTDD08407086_cs_lock_unlock")) {
+         info->quirks.QCTDD08407086_cs_lock_unlock = true;
+         found = true;
+      } else if (!strcmp(item, "QCTDD12766770_r8g8_fc_alignment")) {
+         info->quirks.QCTDD12766770_r8g8_fc_alignment = true;
+         found = true;
+      } else {
+         for (unsigned i = 0; i < ARRAY_SIZE(flags); i++) {
+            if (strcmp(item, flags[i].name))
+               continue;
+
+            *flags[i].val = true;
+
+            /* VPC in GMEM without buffer sizes is useless: the cache is not
+             * allocated, while accesses go by a zero size. We substitute the
+             * a750 (a7xx_gen3) values if not set explicitly, and say so.
+             */
+            if (!strcmp(item, "has_gmem_vpc_attr_buf")) {
+               if (!info->props.sysmem_vpc_attr_buf_size)
+                  info->props.sysmem_vpc_attr_buf_size = 0x20000;
+               if (!info->props.gmem_vpc_attr_buf_size)
+                  info->props.gmem_vpc_attr_buf_size = 0xc000;
+               mesa_logi("TU_FORCE_PROPS: vpc_attr_buf_size sysmem=0x%x gmem=0x%x",
+                         info->props.sysmem_vpc_attr_buf_size,
+                         info->props.gmem_vpc_attr_buf_size);
+            }
+
+            mesa_logi("TU_FORCE_PROPS: %s", flags[i].name);
+            found = true;
+            break;
+         }
+      }
+
+      if (!found)
+         mesa_logw("TU_FORCE_PROPS: unknown flag '%s'", item);
+   }
+
+   free(buf);
+}
+
 VkResult
 tu_physical_device_init(struct tu_physical_device *device,
                         struct tu_instance *instance)
@@ -1726,8 +1869,10 @@ tu_physical_device_init(struct tu_physical_device *device,
                                device->dev_id.chip_id, device->dev_id.gpu_id);
    }
 
-   const struct fd_dev_info info = fd_dev_info(&device->dev_id);
+   struct fd_dev_info info = fd_dev_info(&device->dev_id);
    assert(info.chip);
+
+   tu_force_props(&info);
 
    /* Print a suffix if raytracing is disabled by the SW fuse, in an attempt
     * to avoid confusion when apps don't work.
@@ -1840,17 +1985,6 @@ tu_physical_device_init(struct tu_physical_device *device,
       device->memory.type_count++;
    }
 
-   /* kgsl leaves local_major/minor zeroed, which is fine as it only ever
-    * exposes a single device.
-    */
-   device->memory_budget = vk_memory_budget_acquire(
-      makedev(device->local_major, device->local_minor));
-   if (!device->memory_budget) {
-      result = vk_startup_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
-                                 "memory budget alloc fail");
-      goto fail_free_name;
-   }
-
    /* Provide fallback UBWC config values if the kernel doesn't support
     * providing them. This should match what the kernel programs.
     */
@@ -1878,7 +2012,7 @@ tu_physical_device_init(struct tu_physical_device *device,
                                     NULL, NULL, NULL, /* We set up extensions later */
                                     &dispatch_table);
    if (result != VK_SUCCESS)
-      goto fail_release_budget;
+      goto fail_free_name;
 
    get_device_extensions(device, &device->vk.supported_extensions);
    tu_get_features(device, &device->vk.supported_features);
@@ -1918,7 +2052,7 @@ tu_physical_device_init(struct tu_physical_device *device,
    if (result != VK_SUCCESS) {
       vk_startup_errorf(instance, result, "WSI init failure");
       vk_physical_device_finish(&device->vk);
-      goto fail_release_budget;
+      goto fail_free_name;
    }
 #endif
 
@@ -1936,8 +2070,6 @@ tu_physical_device_init(struct tu_physical_device *device,
 
    return VK_SUCCESS;
 
-fail_release_budget:
-   vk_memory_budget_release(device->memory_budget);
 fail_free_name:
    vk_free(&instance->vk.alloc, const_cast<char *>(device->name));
    return result;
@@ -1959,8 +2091,6 @@ tu_physical_device_finish(struct tu_physical_device *device)
 
    disk_cache_destroy(device->vk.disk_cache);
    vk_free(&device->instance->vk.alloc, const_cast<char *>(device->name));
-
-   vk_memory_budget_release(device->memory_budget);
 
    vk_physical_device_finish(&device->vk);
 }
@@ -2212,7 +2342,7 @@ tu_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pdev,
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *memory_budget_props =
             static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT *>(ext);
-         memory_budget_props->heapUsage[0] = vk_memory_budget_used(physical_device->memory_budget, 0);
+         memory_budget_props->heapUsage[0] = p_atomic_read(&physical_device->heap.used);
          memory_budget_props->heapBudget[0] = tu_get_budget_memory(physical_device, memory_budget_props->heapUsage[0]);
 
          /* The heapBudget and heapUsage values must be zero for array elements
@@ -3082,6 +3212,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    /* Initialize sparse array for refcounting imported BOs */
    util_sparse_array_init(&device->bo_map, sizeof(struct tu_bo), 512);
+   rb_tree_init(&device->bo_iova_tree);
 
    if (physical_device->has_set_iova && !physical_device->has_vm_bind) {
       if (!u_vector_init(&device->zombie_vmas, 64,
@@ -3602,8 +3733,9 @@ static VkResult
 tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
 {
    struct tu_memory_heap *mem_heap = &dev->physical_device->heap;
-   if (!vk_memory_budget_try_add(dev->physical_device->memory_budget, 0,
-                                 bo->size, mem_heap->size)) {
+   uint64_t mem_heap_used = p_atomic_add_return(&mem_heap->used, bo->size);
+   if (mem_heap_used > mem_heap->size) {
+      p_atomic_add(&mem_heap->used, -bo->size);
       tu_bo_finish(dev, bo);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "Out of heap memory");
@@ -3696,8 +3828,7 @@ _tu_destroy_memory(struct tu_device *device,
                   struct tu_device_memory *mem)
 {
    if (mem->bo) {
-      vk_memory_budget_sub(device->physical_device->memory_budget, 0,
-                           mem->bo->size);
+      p_atomic_add(&device->physical_device->heap.used, -mem->bo->size);
       tu_bo_finish(device, mem->bo);
    }
 
@@ -3766,8 +3897,7 @@ tu_AllocateMemory(VkDevice _device,
    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
 
    struct tu_memory_heap *mem_heap = &device->physical_device->heap;
-   uint64_t mem_heap_used =
-      vk_memory_budget_used(device->physical_device->memory_budget, 0);
+   uint64_t mem_heap_used = p_atomic_read(&mem_heap->used);
    if (mem_heap_used > mem_heap->size)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
@@ -4580,6 +4710,74 @@ struct tu_debug_bos_entry {
    uint64_t size;
    const char *name;
 };
+
+static int
+tu_bo_iova_insert_cmp(const struct rb_node *a, const struct rb_node *b)
+{
+   const struct tu_bo *ba = rb_node_data(struct tu_bo, a, iova_node);
+   const struct tu_bo *bb = rb_node_data(struct tu_bo, b, iova_node);
+   /* rb_tree uses inverted cmp: c<0 => left, c>0 => right. */
+   if (ba->iova > bb->iova) return -1;
+   if (ba->iova < bb->iova) return 1;
+   return 0;
+}
+
+static int
+tu_bo_iova_key_cmp(const struct rb_node *n, const void *k)
+{
+   const struct tu_bo *bo = rb_node_data(struct tu_bo, n, iova_node);
+   uint64_t iova = *(const uint64_t *)k;
+   /* rb_tree_search: c<0 => left, c>0 => right. */
+   if (bo->iova > iova) return -1;
+   if (bo->iova < iova) return 1;
+   return 0;
+}
+
+void
+tu_device_iova_insert_bo(struct tu_device *dev, struct tu_bo *bo)
+{
+   mtx_lock(&dev->bo_mutex);
+   if (bo->iova_node.parent || dev->bo_iova_tree.root == &bo->iova_node)
+      rb_tree_remove(&dev->bo_iova_tree, &bo->iova_node);
+   if (bo->iova && bo->size)
+      rb_tree_insert(&dev->bo_iova_tree, &bo->iova_node, tu_bo_iova_insert_cmp);
+   mtx_unlock(&dev->bo_mutex);
+}
+
+void
+tu_device_iova_remove_bo(struct tu_device *dev, struct tu_bo *bo)
+{
+   mtx_lock(&dev->bo_mutex);
+   if (bo->iova_node.parent || dev->bo_iova_tree.root == &bo->iova_node)
+      rb_tree_remove(&dev->bo_iova_tree, &bo->iova_node);
+   bo->iova_node = (struct rb_node){0};
+   mtx_unlock(&dev->bo_mutex);
+}
+
+struct tu_bo *
+tu_device_lookup_bo_by_iova(struct tu_device *dev, uint64_t iova)
+{
+   mtx_lock(&dev->bo_mutex);
+   struct rb_node *n = rb_tree_search_sloppy(&dev->bo_iova_tree, &iova,
+                                             tu_bo_iova_key_cmp);
+   struct tu_bo *bo = NULL;
+   if (n) {
+      struct tu_bo *cand = rb_node_data(struct tu_bo, n, iova_node);
+      if (cand->iova > iova) {
+         struct rb_node *prev = rb_node_prev(n);
+         cand = prev ? rb_node_data(struct tu_bo, prev, iova_node) : NULL;
+      }
+      if (cand && iova >= cand->iova && iova < cand->iova + cand->size)
+         bo = cand;
+   }
+   if (!bo) {
+      rb_tree_foreach(struct tu_bo, cand, &dev->bo_iova_tree, iova_node) {
+         if (iova >= cand->iova && iova < cand->iova + cand->size) { bo = cand; break; }
+      }
+   }
+   mtx_unlock(&dev->bo_mutex);
+   return bo;
+}
 
 const char *
 tu_debug_bos_add(struct tu_device *dev, uint64_t size, const char *name)
