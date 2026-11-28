@@ -496,7 +496,15 @@ struct tu_cmd_state
 
    struct tu_shader *shaders[MESA_SHADER_STAGES];
 
-   const struct tu_program_state *program;
+   /* The pipeline of the last vkCmdBindPipeline(), indexed by the bind point
+    * (VK_PIPELINE_BIND_POINT_GRAPHICS and _COMPUTE are 0 and 1), NULL when
+    * nothing is bound. Generated commands name the pipeline they are built
+    * for instead of relying on what is bound, and binding a pipeline that is
+    * bound already is not free - see tu_dgc_execute_generated_commands().
+    * Cleared with the rest of the state by tu_cmd_buffer_begin(). */
+   struct tu_pipeline *pipeline[2];
+
+   struct tu_program_state program;
 
    struct tu_render_pass_state rp;
 
@@ -663,6 +671,12 @@ struct tu_cmd_state
 
    struct tu_vs_params last_vs_params;
    bool last_draw_indexed;
+   /* Last implicit DGC draw execute whose draw state was emitted by
+    * tu6_draw_common with draw_count == 0. Consecutive executes of the same
+    * layout+pipeline in the same render pass can skip re-emitting unchanged
+    * draw state; any dirtied state or explicit-preprocessed execute clears it. */
+   const struct tu_indirect_command_layout *last_dgc_draw_layout;
+   const struct tu_pipeline *last_dgc_draw_pipeline;
 
    /* Set by tu_sw_multiview_draw() while it replays a draw for a single view
     * on devices without HW multiview. Outside of it SW multiview is never
@@ -700,6 +714,17 @@ struct tu_cb_control_point {
    uint32_t *patchpoint;
    uint32_t patch_value;
    uint32_t original_value;
+};
+
+/* A BO the device generated commands translator allocated, and what it is
+ * for: struct tu_bo's name is only filled in for TU_DEBUG=bo, and its size is
+ * rounded up, so the debug dump needs both the kind and the number of dwords
+ * the translator asked for to print something readable. */
+struct tu_dgc_bo {
+   struct tu_bo *bo;
+   const char *name;
+   uint32_t dwords;
+   uint32_t offset_dwords; /* start inside bo->map, for suballocated streams */
 };
 
 struct tu_cmd_buffer
@@ -793,6 +818,32 @@ struct tu_cmd_buffer
 
    struct util_dynarray msrtss_color_temporaries;
    struct util_dynarray msrtss_depth_temporaries;
+
+   /* BOs the device generated commands translator allocates per
+    * vkCmdExecuteGeneratedCommandsEXT: per-sequence compute driver params
+    * (struct tu_dgc_bo). Finished when the command buffer is reset or
+    * destroyed. */
+   struct util_dynarray dgc_bos;
+
+   /* Suballocated command stream for DGC preprocess. Reused across the
+    * executes of one command buffer and reset to offset 0 when the command
+    * buffer is reset (the buffer is then idle). The preprocess shader is its
+    * only writer, so it needs no CPU mapping; keeping the allocation instead
+    * of doing one per execute avoids the GEM alloc - the dominant fixed
+    * cost. */
+   struct {
+      struct tu_bo *bo;
+      uint32_t size;
+      uint32_t offset;
+   } dgc_stream;
+
+   /* Suballocated per-dispatch driver params for DGC compute sequences.
+    * Written by the preprocess shader through its VA; no CPU mapping needed. */
+   struct {
+      struct tu_bo *bo;
+      uint32_t size;
+      uint32_t offset;
+   } dgc_params;
 
    uint32_t vsc_draw_strm_pitch;
    uint32_t vsc_prim_strm_pitch;
@@ -1037,9 +1088,6 @@ void
 tu7_set_thread_both_patchpoint(struct tu_cmd_buffer *cmd,
                                struct tu_cs *cs);
 
-void
-tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear);
-
 /* For bin offsetting we want to do "Euclidean division," where the remainder
  * (i.e. the offset of the bin) is always positive. Unfortunately C/C++
  * remainder and division don't do this, so we have to implement it ourselves.
@@ -1078,5 +1126,25 @@ tu_fdm_num_layers(const struct tu_cmd_buffer *cmd)
    return cmd->state.pass->num_views ? cmd->state.pass->num_views : 
       (cmd->state.fdm_per_layer ? cmd->state.framebuffer->layers : 1);
 }
+
+/* DGC's internal probe path (see tu_dgc_probe.cc): dispatches an internal
+ * compute shader created on demand, which writes a payload (four dwords, the
+ * CP_MEM_WRITE packet) into a buffer, and then a barrier and a
+ * CP_INDIRECT_BUFFER for that payload. The test rig reaches it through the
+ * exported entry point. */
+void tu_dgc_probe_dispatch(struct tu_cmd_buffer *cmd, struct tu_buffer *buf,
+                           VkDeviceSize offset, struct tu_buffer *marker_buf,
+                           VkDeviceSize marker_offset, uint32_t value);
+
+/* DGC: vkCmdExecuteGeneratedCommandsEXT. Dispatches the internal preprocess
+ * shader, which turns the sequences into a PM4 stream, then a barrier and a
+ * CP_INDIRECT_BUFFER for that stream. The body depends on the chip, so it
+ * lives in tu_cmd_buffer.cc. */
+void tu_dgc_execute_generated_commands(struct tu_cmd_buffer *cmd,
+                                       VkBool32 isPreprocessed,
+                                       const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo);
+void tu_dgc_preprocess_generated_commands(struct tu_cmd_buffer *cmd,
+                                          struct tu_cmd_buffer *state_cmd,
+                                          const VkGeneratedCommandsInfoEXT *pInfo);
 
 #endif /* TU_CMD_BUFFER_H */

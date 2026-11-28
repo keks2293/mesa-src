@@ -9,6 +9,7 @@
 
 #include "tu_cmd_buffer.h"
 
+#include "nir/nir_builder.h"
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
 #include "vk_render_pass.h"
@@ -17,18 +18,24 @@
 #include "common/freedreno_gpu_event.h"
 #include "common/freedreno_lrz.h"
 #include "common/freedreno_vrs.h"
+#include "ir3/ir3_nir.h"
+#include "ir3/ir3_shader.h"
 #include "tu_autotune.h"
 #include "tu_buffer.h"
 #include "tu_clear_blit.h"
 #include "tu_cs.h"
+#include "tu_dgc.h"
 #include "tu_event.h"
 #include "tu_image.h"
 #include "tu_knl.h"
 #include "tu_perfetto.h"
 #include "tu_scratch_ram.h"
+#include "tu_shader.h"
 #include "tu_subsampled_image.h"
 #include "tu_tile_config.h"
 #include "tu_tracepoints.h"
+
+#include <inttypes.h>
 #include "tu_trace_bin_layout.h"
 
 enum tu_cmd_buffer_status {
@@ -102,7 +109,7 @@ tu_cmd_buffer_status_gpu_write(struct tu_cmd_buffer *cmd_buffer,
 }
 
 static void
-tu_emit_rb_done_ts(struct tu_cs *cs, uint32_t onchip_addr, uint32_t value)
+tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno)
 {
    tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
    tu_cs_emit(cs, CP_EVENT_WRITE7_0(
@@ -111,13 +118,7 @@ tu_emit_rb_done_ts(struct tu_cs *cs, uint32_t onchip_addr, uint32_t value)
       .write_dst = EV_DST_ONCHIP,
       .write_enabled = true).value);
    tu_cs_emit_qw(cs, onchip_addr);
-   tu_cs_emit(cs, value);
-}
-
-static void
-tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno, bool clear)
-{
-   tu_emit_rb_done_ts(cs, onchip_addr, seqno);
+   tu_cs_emit(cs, seqno);
 
    tu_cs_emit_pkt7(cs, CP_WAIT_REG_MEM, 6);
    tu_cs_emit(cs, CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP));
@@ -125,38 +126,6 @@ tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno, bool
    tu_cs_emit(cs, CP_WAIT_REG_MEM_3_REF(seqno));
    tu_cs_emit(cs, CP_WAIT_REG_MEM_4_MASK(~0u));
    tu_cs_emit(cs, CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(2));
-
-   if (clear)
-      tu_emit_rb_done_ts(cs, onchip_addr, 0);
-}
-
-/* Wait until the writes of all previously issued events that write through
- * RB_DONE_TS (e.g. RB_DONE_TS writes or ZPASS_DONE accumulation) have landed.
- * The only way to wait for them is to wait on a value they wrote, however we
- * don't know the value nor can rely on the previous value being zero. So we
- * have to issue our own RB_DONE_TS with a known value and wait for it.
- */
-void
-tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear)
-{
-   static uint32_t seqno = 0;
-   uint32_t value = p_atomic_add_return(&seqno, 1);
-   /* 0 is the cleared value. */
-   if (value == 0)
-      value = p_atomic_add_return(&seqno, 1);
-
-   if (threads & CP_SET_THREAD_BR) {
-      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);
-      tu_wait_for_rb_done(cs, TU_ONCHIP_BR_RB_DONE_BARRIER, value, clear);
-      tu_cond_exec_end(cs);
-   }
-
-   if (threads & CP_SET_THREAD_BV) {
-      /* BV can race BR so we cannot wait on the same addr in both since it can be overwritten. */
-      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BV);
-      tu_wait_for_rb_done(cs, TU_ONCHIP_BV_RB_DONE_BARRIER, value, clear);
-      tu_cond_exec_end(cs);
-   }
 }
 
 template <chip CHIP>
@@ -168,9 +137,25 @@ tu_clone_trace_range(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (u_trace_iterator_equal(begin, end))
       return;
 
-   /* TODO: Maybe we can do this only when we copy from memory written by RB_DONE_TS? */
-   if constexpr (CHIP >= A7XX)
-      tu7_wait_for_rb_done(cs, CP_SET_THREAD_BOTH, false);
+   /* The only way to wait for tracepoint's RB_DONE_TS completion on A7XX+ is to wait
+    * on a value it written, however neither we know the value tracepoint writes,
+    * nor we can rely on previous value being zero. So we have to issue our own
+    * RB_DONE_TS with known value and wait for it.
+    */
+    /* TODO: Maybe we can do this only when we copy from memory written by RB_DONE_TS? */
+    if constexpr (CHIP >= A7XX) {
+      static uint32_t seqno = 0;
+      uint32_t value = p_atomic_add_return(&seqno, 1);
+
+      /* BV can race BR so we cannot wait on the same addr in both since it can be overwritten. */
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);
+      tu_wait_for_rb_done(cs, TU_ONCHIP_BR_U_TRACE_BARRIER, value);
+      tu_cond_exec_end(cs);
+
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BV);
+      tu_wait_for_rb_done(cs, TU_ONCHIP_BV_U_TRACE_BARRIER, value);
+      tu_cond_exec_end(cs);
+   }
 
    tu_cs_emit_wfi(cs);
    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
@@ -2244,7 +2229,7 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
                         ? A6XX_SP_CHICKEN_BITS_EOLM_ENABLE
                         : 0);
             break;
-         case SP_CHICKEN_BITS_2(A7XX).reg:
+         case REG_A7XX_SP_CHICKEN_BITS_2:
             if (phys_dev->info->props.has_independent_icache_miss &&
                 dev->instance->drirc.perf.independent_icache_miss)
                value |= A7XX_SP_CHICKEN_BITS_2_INDEPENDENT_ICACHE_MISS;
@@ -4217,7 +4202,16 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
 
    tu_autotune::rp_ctx_t rp_ctx = NULL;
-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
+   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
+
+   /* Diagnostic only (TU_DBG_RM_HIST=1): record the verdict, whether HW binning
+    * would be used, and the reason string the driver keeps for itself.  The
+    * ask is the same one the real path asks, in the same order.
+    */
+   tu_dbg_note_render_mode(sysmem, !sysmem && use_hw_binning(cmd_buffer),
+                           cmd_buffer->state.rp.force_render_mode_reason);
+
+   if (sysmem)
       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
    else
       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
@@ -4309,11 +4303,51 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
    for (unsigned i = 0; i < MAX_BIND_POINTS; i++)
       cmd_buffer->descriptors[i].push_set.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
 
+   cmd_buffer->dgc_stream = (decltype(cmd_buffer->dgc_stream)){};
+   cmd_buffer->dgc_params = (decltype(cmd_buffer->dgc_params)){};
+
    *cmd_buffer_out = &cmd_buffer->vk;
 
    return VK_SUCCESS;
 }
 
+/* How much of a generated command stream TU_DEBUG=dgcdump prints. The point
+ * is to recognize the packets the translator wrote, not to print a whole
+ * stream, which can be megabytes long. */
+#define TU_DGC_DUMP_DWORDS 256
+
+/* DGC debug: what the GPU left in the stream and driver params BOs. Called
+ * where they are finished, which is after the submit that used them, so the
+ * contents are the generated ones. */
+static void
+tu_dgc_dump_bos(struct tu_device *dev, struct util_dynarray *bos)
+{
+   if (!TU_DEBUG(DGC_DUMP))
+      return;
+
+   util_dynarray_foreach (bos, struct tu_dgc_bo, dgc_bo) {
+      struct tu_bo *b = dgc_bo->bo;
+      if (tu_bo_map(dev, b, NULL) != VK_SUCCESS) {
+         fprintf(stderr, "dgc: %s at %#llx: not mapped\n", dgc_bo->name,
+                 (unsigned long long)b->iova);
+         continue;
+      }
+
+      const uint32_t *p = (const uint32_t *)b->map + dgc_bo->offset_dwords;
+      const uint32_t avail = (uint32_t)b->size / 4 > dgc_bo->offset_dwords
+                                ? (uint32_t)b->size / 4 - dgc_bo->offset_dwords
+                                : 0;
+      const uint32_t n = MIN2(MIN2(dgc_bo->dwords, avail), TU_DGC_DUMP_DWORDS);
+      fprintf(stderr, "dgc: %s at %#llx+%u, %u dwords\n", dgc_bo->name,
+              (unsigned long long)b->iova, dgc_bo->offset_dwords, n);
+      for (uint32_t i = 0; i < n; i++)
+         fprintf(stderr, "  %04x: %08x%s", i, p[i], (i % 4 == 3) ? "\n" : " ");
+      if (n % 4)
+         fprintf(stderr, "\n");
+
+      (void)tu_bo_unmap(dev, b, false);
+   }
+}
 static void
 tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
 {
@@ -4385,6 +4419,22 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd_buffer->vis_stream_bos);
    util_dynarray_fini(&cmd_buffer->vis_stream_cs_bos);
 
+   /* DGC: per-execute driver-param BOs and the suballocated stream. */
+   tu_dgc_dump_bos(cmd_buffer->device, &cmd_buffer->dgc_bos);
+   util_dynarray_foreach (&cmd_buffer->dgc_bos, struct tu_dgc_bo, dgc_bo) {
+      if (dgc_bo->bo != cmd_buffer->dgc_stream.bo)
+         tu_bo_finish(cmd_buffer->device, dgc_bo->bo);
+   }
+   util_dynarray_fini(&cmd_buffer->dgc_bos);
+   if (cmd_buffer->dgc_stream.bo) {
+      tu_bo_finish(cmd_buffer->device, cmd_buffer->dgc_stream.bo);
+      cmd_buffer->dgc_stream = (decltype(cmd_buffer->dgc_stream)){};
+   }
+   if (cmd_buffer->dgc_params.bo) {
+      tu_bo_finish(cmd_buffer->device, cmd_buffer->dgc_params.bo);
+      cmd_buffer->dgc_params = (decltype(cmd_buffer->dgc_params)){};
+   }
+
    vk_command_buffer_finish(&cmd_buffer->vk);
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
 }
@@ -4440,6 +4490,17 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
       tu_destroy_memory(cmd_buffer->device, *mem);
    }
    util_dynarray_clear(&cmd_buffer->msrtss_depth_temporaries);
+
+   /* The generated BOs are no longer referenced: the command streams are
+    * reset. The suballocated stream BO stays mapped and is rewound. */
+   tu_dgc_dump_bos(cmd_buffer->device, &cmd_buffer->dgc_bos);
+   util_dynarray_foreach (&cmd_buffer->dgc_bos, struct tu_dgc_bo, dgc_bo) {
+      if (dgc_bo->bo != cmd_buffer->dgc_stream.bo)
+         tu_bo_finish(cmd_buffer->device, dgc_bo->bo);
+   }
+   util_dynarray_clear(&cmd_buffer->dgc_bos);
+   cmd_buffer->dgc_stream.offset = 0;
+   cmd_buffer->dgc_params.offset = 0;
 
    u_trace_fini(&cmd_buffer->trace);
    u_trace_init(&cmd_buffer->trace, &cmd_buffer->device->trace_context);
@@ -4917,8 +4978,7 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
          (set->va | BINDLESS_DESCRIPTOR_64B) : 0;
 
       /* Compute consts are emitted on every dispatch. */
-      if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
-          cmd->state.program->uses_bindless_base_addrs)
+      if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program.uses_bindless_base_addrs)
          cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
 
       if (!set)
@@ -5095,8 +5155,7 @@ tu_set_descriptor_buffer_offsets(
          BINDLESS_DESCRIPTOR_64B;
 
       /* Compute consts are emitted on every dispatch. */
-      if ((bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
-           cmd->state.program->uses_bindless_base_addrs) ||
+      if ((bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program.uses_bindless_base_addrs) ||
           set_layout->has_inline_uniforms)
          cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
    }
@@ -5650,6 +5709,10 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
 
+   /* See struct tu_cmd_state::pipeline - generated commands ask which
+    * pipeline they are built for. */
+   cmd->state.pipeline[pipelineBindPoint] = pipeline;
+
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
       cmd->state.shaders[MESA_SHADER_COMPUTE] =
          pipeline->shaders[MESA_SHADER_COMPUTE];
@@ -5664,6 +5727,8 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    struct tu_graphics_pipeline *gfx_pipeline = tu_pipeline_to_graphics(pipeline);
    cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_SHADER_CONSTS |
                        TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_PROGRAM;
+   cmd->state.last_dgc_draw_layout = NULL;
+   cmd->state.last_dgc_draw_pipeline = NULL;
 
    tu_bind_vs(cmd, pipeline->shaders[MESA_SHADER_VERTEX]);
    tu_bind_tcs(cmd, pipeline->shaders[MESA_SHADER_TESS_CTRL]);
@@ -5684,7 +5749,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
 
    vk_cmd_set_dynamic_graphics_state(&cmd->vk,
                                      &gfx_pipeline->dynamic_state);
-   cmd->state.program = &pipeline->program;
+   cmd->state.program = pipeline->program;
 
    cmd->state.load_state = pipeline->load_state;
    cmd->state.prim_order_gmem = pipeline->prim_order.state_gmem;
@@ -6739,6 +6804,13 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
    }
    cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
+
+   /* A secondary may have bound whatever it liked, and the primary has no
+    * idea which pipeline the state it now marks dirty belongs to. Generated
+    * commands compare against this to decide whether to bind, so it has to
+    * say "nothing known" here. */
+   cmd->state.pipeline[VK_PIPELINE_BIND_POINT_GRAPHICS] = NULL;
+   cmd->state.pipeline[VK_PIPELINE_BIND_POINT_COMPUTE] = NULL;
 
    if (!cmd->state.lrz.gpu_dir_tracking && cmd->state.pass) {
       /* After a secondary command buffer is executed, LRZ is not valid
@@ -7958,8 +8030,8 @@ tu7_emit_shared_preamble_consts(
    const struct tu_push_constant_range *shared_consts,
    uint32_t *push_constants)
 {
-   tu_cs_emit_pkt4(cs, SP_SHARED_CONSTANT_GFX_REG(CHIP, shared_consts->lo_dwords).reg,
-                   shared_consts->dwords);
+   unsigned reg = SP_SHARED_CONSTANT_GFX_REG(CHIP, shared_consts->lo_dwords).reg;
+   tu_cs_emit_pkt4(cs, reg, shared_consts->dwords);
    tu_cs_emit_array(cs, push_constants + shared_consts->lo_dwords,
                     shared_consts->dwords);
 }
@@ -8095,7 +8167,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
    uint32_t dwords = 0;
    const struct tu_push_constant_range *shared_consts =
       compute ? &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state.push_consts :
-      &cmd->state.program->shared_consts;
+      &cmd->state.program.shared_consts;
 
    dwords = tu6_const_size(cmd, shared_consts, compute);
 
@@ -8132,7 +8204,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++) {
          const struct tu_program_descriptor_linkage *link =
-            &cmd->state.program->link[type];
+            &cmd->state.program.link[type];
          tu6_emit_per_stage_push_consts(&cs, &link->tu_const_state,
                                         &link->const_state,
                                         static_cast<mesa_shader_stage>(type),
@@ -8381,7 +8453,7 @@ static uint32_t
 fs_params_offset(struct tu_cmd_buffer *cmd)
 {
    const struct tu_program_descriptor_linkage *link =
-      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
+      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
    const struct ir3_const_state *const_state = &link->const_state;
 
    if (const_state->num_driver_params <= IR3_DP_FS_DYNAMIC)
@@ -8400,7 +8472,7 @@ static uint32_t
 fs_params_size(struct tu_cmd_buffer *cmd)
 {
    const struct tu_program_descriptor_linkage *link =
-      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
+      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
    const struct ir3_const_state *const_state = &link->const_state;
 
    return DIV_ROUND_UP(const_state->num_driver_params - IR3_DP_FS_DYNAMIC, 4);
@@ -8658,16 +8730,16 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
                 /* note: draw_count is 0 for indirect */
                 uint32_t draw_count)
 {
-   const struct tu_program_state *program = cmd->state.program;
+   const struct tu_program_state *program = &cmd->state.program;
    struct tu_render_pass_state *rp = &cmd->state.rp;
 
    trace_start_draw(
       &cmd->rp_trace, &cmd->draw_cs, cmd, draw_count,
-      const_cast<char *>(program->stage_blake3[MESA_SHADER_VERTEX]),
-      const_cast<char *>(program->stage_blake3[MESA_SHADER_TESS_CTRL]),
-      const_cast<char *>(program->stage_blake3[MESA_SHADER_TESS_EVAL]),
-      const_cast<char *>(program->stage_blake3[MESA_SHADER_GEOMETRY]),
-      const_cast<char *>(program->stage_blake3[MESA_SHADER_FRAGMENT]));
+      cmd->state.program.stage_blake3[MESA_SHADER_VERTEX],
+      cmd->state.program.stage_blake3[MESA_SHADER_TESS_CTRL],
+      cmd->state.program.stage_blake3[MESA_SHADER_TESS_EVAL],
+      cmd->state.program.stage_blake3[MESA_SHADER_GEOMETRY],
+      cmd->state.program.stage_blake3[MESA_SHADER_FRAGMENT]);
 
    /* Emit state first, because it's needed for bandwidth calculations */
    uint32_t dynamic_draw_state_dirty = 0;
@@ -8740,7 +8812,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
    }
 
    if (FD_QUIRK(cmd->device->physical_device->info, QCTDD10497382_rt_workaround) &&
-       cmd->state.program->uses_ray_intersection) {
+       cmd->state.program.uses_ray_intersection) {
       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
    }
 
@@ -8951,6 +9023,10 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
     */
    cmd->state.dirty &= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
    BITSET_ZERO(cmd->vk.dynamic_graphics_state.dirty);
+   /* Any draw-state emission invalidates the DGC fast-reuse marker; DGC
+    * execute sets it again when it intentionally emitted draw_count==0 state. */
+   cmd->state.last_dgc_draw_layout = NULL;
+   cmd->state.last_dgc_draw_pipeline = NULL;
    return VK_SUCCESS;
 }
 
@@ -8998,7 +9074,7 @@ static uint32_t
 vs_params_offset(struct tu_cmd_buffer *cmd)
 {
    const struct tu_program_descriptor_linkage *link =
-      &cmd->state.program->link[MESA_SHADER_VERTEX];
+      &cmd->state.program.link[MESA_SHADER_VERTEX];
    const struct ir3_const_state *const_state = &link->const_state;
 
    uint32_t param_offset =
@@ -9888,6 +9964,13 @@ struct tu_dispatch_info
     * Indirect compute parameters resource.
     */
    VkDeviceAddress indirect;
+
+   /**
+    * Device generated commands: driver params UBO whose group counts the
+    * preprocess shader already wrote. When non-zero the params are loaded
+    * from there instead of being rebuilt with a zeroed grid.
+    */
+   VkDeviceAddress params_iova;
 };
 
 static inline struct ir3_driver_params_cs
@@ -9914,11 +9997,14 @@ build_driver_params_cs(const struct ir3_shader_variant *variant,
 }
 
 template <chip CHIP>
-static void
+/* Returns the IOVA of the driver params when they live in a BO of their own
+ * (the preamble path, which is what A7XX and later use), else 0. */
+static uint64_t
 tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
                               struct tu_cs *cs,
                               const struct tu_dispatch_info *info)
 {
+   uint64_t params_iova = 0;
    mesa_shader_stage type = MESA_SHADER_COMPUTE;
    const struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
    const struct ir3_shader_variant *variant = shader->variant;
@@ -9929,7 +10015,7 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
    if (cmd->device->physical_device->info->props.load_shader_consts_via_preamble) {
       uint32_t num_consts = const_state->driver_params_ubo.size;
       if (num_consts == 0)
-         return;
+         return 0;
 
       bool direct_indirect_load =
          !(info->indirect & 0xf) &&
@@ -9937,7 +10023,9 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
 
       uint64_t iova = 0;
 
-      if (!info->indirect) {
+      if (!info->indirect && info->params_iova != 0) {
+         iova = info->params_iova;
+      } else if (!info->indirect) {
          struct ir3_driver_params_cs driver_params =
             build_driver_params_cs(variant, info);
 
@@ -9948,7 +10036,7 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
          VkResult result = tu_cs_alloc(&cmd->sub_cs, consts_vec4, 4, &consts);
          if (result != VK_SUCCESS) {
             vk_command_buffer_set_error(&cmd->vk, result);
-            return;
+            return 0;
          }
          memcpy(consts.map, &driver_params, num_consts * sizeof(uint32_t));
          iova = consts.iova;
@@ -10007,13 +10095,18 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
       int size_vec4s = DIV_ROUND_UP(num_consts, 4);
       tu_cs_emit_qw(cs, iova | (static_cast<uint64_t>(A6XX_UBO_1_SIZE(size_vec4s)) << 32));
 
+      /* The counts sit at offset 0 of the struct, and only a BO built here
+       * can be patched by the DGC path later in the submit. */
+      if (!info->indirect)
+         params_iova = iova;
+
    } else {
       uint32_t offset =
          const_state->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
       if (!ir3_const_can_upload(&const_state->allocs,
                                 IR3_CONST_ALLOC_DRIVER_PARAMS,
                                 variant->constlen))
-         return;
+         return 0;
 
       uint32_t num_consts = MIN2(const_state->num_driver_params,
                                  (variant->constlen - offset) * 4);
@@ -10095,51 +10188,82 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
          }
       }
    }
+
+   return params_iova;
 }
 
-template <chip CHIP>
-static void
-tu_dispatch(struct tu_cmd_buffer *cmd,
-            const struct tu_dispatch_info *info)
+/* Caps for the BOs one vkCmdExecuteGeneratedCommandsEXT allocates. */
+#define TU_DGC_MAX_DEVICE_MEM (512u << 20)
+
+/* Dwords per sequence in the per-sequence compute driver params block. */
+#define TU_DGC_CS_PARAMS_SLOT 16
+
+
+/* One vec4-aligned block of ir3_driver_params_cs per generated sequence. The
+ * DISPATCH token needs one: like tu_CmdDispatchIndirect(), the group counts
+ * stay in memory and CP_EXEC_CS_INDIRECT fetches them, and gl_NumWorkGroups,
+ * gl_WorkGroupID and the subgroup size are driver params, so both read the
+ * same block and the preprocess shader has to fill it in per sequence.
+ * Sixteen dwords covers the whole struct, including the fields that only
+ * unaligned dispatches use.
+ *
+ * The block is written by the GPU and the BO is never mapped, so it carries no
+ * CPU cache lines at all.
+ */
+static VkResult
+tu_dgc_cs_params_alloc(struct tu_cmd_buffer *cmd, uint32_t seq_count,
+                       uint64_t *iova)
 {
-   if (!info->indirect &&
-       (info->blocks[0] == 0 || info->blocks[1] == 0 || info->blocks[2] == 0))
-      return;
+   const uint64_t size64 =
+      (uint64_t)seq_count * TU_DGC_CS_PARAMS_SLOT * sizeof(uint32_t);
+   if (size64 > TU_DGC_MAX_DEVICE_MEM)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   const uint32_t size = (uint32_t)size64;
 
-   struct tu_cs *cs = &cmd->cs;
+   uint32_t off = align(cmd->dgc_params.offset, 64u);
+   if (!cmd->dgc_params.bo || off + size > cmd->dgc_params.size) {
+      if (cmd->dgc_params.bo) {
+         tu_bo_finish(cmd->device, cmd->dgc_params.bo);
+         cmd->dgc_params = (decltype(cmd->dgc_params)){};
+      }
+      uint32_t bo_size = MAX2(size, 64u * 1024u);
+      bo_size = align(bo_size, 4096u);
+      struct tu_bo *new_bo = NULL;
+      VkResult result = tu_bo_init_new(cmd->device, NULL, &new_bo, bo_size,
+                                       TU_BO_ALLOC_NO_FLAGS, "dgc cs params");
+      if (result != VK_SUCCESS)
+         return result;
+      cmd->dgc_params.bo = new_bo;
+      cmd->dgc_params.size = bo_size;
+      cmd->dgc_params.offset = 0;
+      off = 0;
+   }
+
+   const struct tu_dgc_bo dgc_bo = {
+      .bo = cmd->dgc_params.bo,
+      .name = "driver params",
+      .dwords = size / sizeof(uint32_t),
+      .offset_dwords = off / sizeof(uint32_t),
+   };
+   util_dynarray_append(&cmd->dgc_bos, dgc_bo);
+   *iova = cmd->dgc_params.bo->iova + off;
+   cmd->dgc_params.offset = off + size;
+   return VK_SUCCESS;
+}
+
+/* Emits everything the bound compute pipeline needs in order to run, up to
+ * but excluding the packet that launches it, so that the regular dispatch
+ * path and device generated commands share it. Returns the IOVA of the
+ * driver params UBO, or 0 when the params do not live in their own BO; the
+ * DGC path writes the group counts fetched on the GPU there.
+ */
+template <chip CHIP>
+static uint64_t
+tu_compute_state_emit(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                      const struct tu_dispatch_info *info)
+{
    struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
-
-   bool emit_instrlen_workaround =
-      shader->variant->instrlen >
-      cmd->device->physical_device->info->props.instr_cache_size;
-
-   /* We don't use draw states for dispatches, so the bound pipeline
-    * could be overwritten by reg stomping in a renderpass or blit.
-    */
-   if (cmd->device->dbg_renderpass_stomp_cs) {
-      tu_cs_emit_state_ib(&cmd->cs, shader->state);
-      cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
-   }
-
-   /* There appears to be a HW bug where in some rare circumstances it appears
-    * to accidentally use the FS instrlen instead of the CS instrlen, which
-    * affects all known gens. Based on various experiments it appears that the
-    * issue is that when prefetching a branch destination and there is a cache
-    * miss, when fetching from memory the HW bounds-checks the fetch against
-    * SP_CS_INSTR_SIZE, except when one of the two register contexts is active
-    * it accidentally fetches SP_PS_INSTR_SIZE from the other (inactive)
-    * context. To workaround it we set the FS instrlen here and do a dummy
-    * event to roll the context (because it fetches SP_PS_INSTR_SIZE from the
-    * "wrong" context). Because the bug seems to involve cache misses, we
-    * don't emit this if the entire CS program fits in cache, which will
-    * hopefully be the majority of cases.
-    *
-    * See https://gitlab.freedesktop.org/mesa/mesa/-/issues/5892
-    */
-   if (emit_instrlen_workaround) {
-      tu_cs_emit_regs(cs, A6XX_SP_PS_INSTR_SIZE(shader->variant->instrlen));
-      tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
-   }
+   uint64_t params_iova;
 
    cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
 
@@ -10151,7 +10275,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
    /* note: no reason to have this in a separate IB */
    tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
 
-   tu_emit_compute_driver_params<CHIP>(cmd, cs, info);
+   params_iova = tu_emit_compute_driver_params<CHIP>(cmd, cs, info);
 
    if (cmd->state.dirty & TU_CMD_DIRTY_COMPUTE_DESC_SETS) {
       tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -10307,6 +10431,57 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
    }
 
+   return params_iova;
+}
+
+template <chip CHIP>
+static void
+tu_dispatch(struct tu_cmd_buffer *cmd,
+            const struct tu_dispatch_info *info)
+{
+   if (!info->indirect &&
+       (info->blocks[0] == 0 || info->blocks[1] == 0 || info->blocks[2] == 0))
+      return;
+
+   struct tu_cs *cs = &cmd->cs;
+   struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+
+   bool emit_instrlen_workaround =
+      shader->variant->instrlen >
+      cmd->device->physical_device->info->props.instr_cache_size;
+
+   /* We don't use draw states for dispatches, so the bound pipeline
+    * could be overwritten by reg stomping in a renderpass or blit.
+    */
+   if (cmd->device->dbg_renderpass_stomp_cs) {
+      tu_cs_emit_state_ib(cs, shader->state);
+      cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   }
+
+   /* There appears to be a HW bug where in some rare circumstances it appears
+    * to accidentally use the FS instrlen instead of the CS instrlen, which
+    * affects all known gens. Based on various experiments it appears that the
+    * issue is that when prefetching a branch destination and there is a cache
+    * miss, when fetching from memory the HW bounds-checks the fetch against
+    * SP_CS_INSTR_SIZE, except when one of the two register contexts is active
+    * it accidentally fetches SP_PS_INSTR_SIZE from the other (inactive)
+    * context. To workaround it we set the FS instrlen here and do a dummy
+    * event to roll the context (because it fetches SP_PS_INSTR_SIZE from the
+    * "wrong" context). Because the bug seems to involve cache misses, we
+    * don't emit this if the entire CS program fits in cache, which will
+    * hopefully be the majority of cases.
+    *
+    * See https://gitlab.freedesktop.org/mesa/mesa/-/issues/5892
+    */
+   if (emit_instrlen_workaround) {
+      tu_cs_emit_regs(cs, A6XX_SP_PS_INSTR_SIZE(shader->variant->instrlen));
+      tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
+   }
+
+   tu_compute_state_emit<CHIP>(cmd, cs, info);
+
+   const uint16_t *local_size = shader->variant->local_size;
+
    if (info->indirect) {
       trace_start_compute_indirect(&cmd->trace, cs, cmd, info->unaligned,
                                    const_cast<char *>(shader->variant->blake3_str));
@@ -10367,6 +10542,1934 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
    }
 
    cmd->state.total_dispatches++;
+}
+
+/* ---------------- DGC: vkCmdExecuteGeneratedCommandsEXT -----------------
+ *
+ * The real preprocess: an internal compute shader of one thread per group
+ * reads the layout descriptor (a BO belonging to the layout,
+ * tu_dgc_gpu_layout) and the sequences at indirectAddress, and writes the
+ * generated PM4 stream into the stream BO:
+ *   PC  -> PKT4(pc_base + dst/4, n) + n dwords from the sequence;
+ *   SI  -> PKT4(pc_base + dst/4, 1) + the index of the sequence;
+ *   DRAW / DRAW_INDEXED
+ *       -> CP_DRAW_INDIRECT_MULTI (header + 9), where the CP reads the draw
+ *          arguments (indexCount...firstInstance) from seq + src itself;
+ *   INDEX_BUFFER
+ *       -> no dwords: it replaces the index buffer address, MAX_INDICES and
+ *          the INDEX_SIZE field of the DRAW_INDEXED command of the sequence,
+ *          all of which that command otherwise takes from the bound state;
+ *   DISPATCH
+ *       -> CP_LOAD_STATE6 for the driver params of the sequence, then
+ *          CP_EXEC_CS_INDIRECT (header + 4), whose group counts the CP also
+ *          reads from memory.
+ * Then a "write the stream -> fetch the IB" barrier (CLEAN -> WFI -> WFM)
+ * and a CP_INDIRECT_BUFFER for the stream.
+ *
+ * PC/SI/IB/DRAW/DRAW_INDEXED/DISPATCH are supported. Every other token is
+ * rejected by vkCreateIndirectCommandsLayoutEXT, so a layout with one never
+ * gets here.
+ *
+ * Parameters (push constants of the internal shader, 31 dwords):
+ *   [0..1]   VA of the layout descriptor,
+ *   [2..3]   indirectAddress,
+ *   [4..5]   sequenceCountAddress (0 = none),
+ *   [6..7]   VA of the stream BO,
+ *   [8]      max_sequence_count,
+ *   [9]      pc_base_reg = SP_SHARED_CONSTANT_GFX_REG(CHIP, lo_dwords) of
+ *            the bound pipeline, which is what PC tokens write to,
+ *   [10..15] DRAW_INDEXED: initiator, word1 (OPCODE|DST_OFF),
+ *            index VA (qw), max_index_count, the pkt7 header (cnt=9),
+ *   [16..18] DRAW: the pkt7 header (cnt=6), initiator,
+ *            word1 (OPCODE|DST_OFF),
+ *   [19..28] DISPATCH: the CP_EXEC_CS_INDIRECT header, the local size, the
+ *            header and word0 of the driver params load, the VA of the
+ *            per-sequence driver params block, the subgroup size, the shift
+ *            for its id, the extra dword of the load's address and the
+ *            offset of that address within the block,
+ *   [29]     dwords_per_seq, the fixed size of one sequence in the stream.
+ * The payload does not inline the draw command: the CP reads the Vulkan
+ * format (indexCount/instanceCount/firstIndex/firstVertex/firstInstance) at
+ * VA seq+src itself, like the regular tu_CmdDraw{Indexed}Indirect.
+ *
+ * The shader computes the PKT4 header itself, because the register is
+ * dynamic: the parity is an XOR-fold, as in pm4_pkt4_hdr (freedreno_pm4.h).
+ *
+ * Stream: draw_cs when a renderpass is active (state.pass), otherwise cs.
+ * That order is correct because tu_cmd_render emits cs -> CALL(draw_cs) at
+ * the end of the renderpass, which covers everything appended to draw_cs
+ * while it was active.
+ */
+
+static struct tu_pipeline_layout dgc_preprocess_layout;
+
+static inline nir_def *
+dgc_pc_u32(nir_builder *b, uint32_t byte_off)
+{
+   return nir_load_push_constant(b, 1, 32, nir_imm_int(b, byte_off),
+                                 .base = 0, .range = byte_off + 4);
+}
+
+static inline nir_def *
+dgc_pc_u64(nir_builder *b, uint32_t byte_off)
+{
+   nir_def *v = nir_load_push_constant(b, 2, 32, nir_imm_int(b, byte_off),
+                                       .base = 0, .range = byte_off + 8);
+   return nir_pack_64_2x32(b, v);
+}
+
+static inline nir_def *
+dgc_imm64(nir_builder *b, uint64_t value)
+{
+   return nir_pack_64_2x32(
+      b, nir_vec2(b, nir_imm_int(b, (uint32_t)value),
+                  nir_imm_int(b, (uint32_t)(value >> 32))));
+}
+
+/* 32-bit select on a mask. cond is the 1-bit result of a comparison, and
+ * nir_icsel_eqz wants a 32-bit src0 (tint), hence the b2i32. IR3 has no
+ * b32csel; nir_icsel_eqz is native: (m == 0) ? a : b. */
+static inline nir_def *
+dgc_sel(nir_builder *b, nir_def *cond, nir_def *if_zero, nir_def *if_nonzero)
+{
+   return nir_icsel_eqz(b, nir_b2i32(b, cond), if_zero, if_nonzero);
+}
+
+/* pm4_odd_parity_bit: an XOR-swap fold. PM4 wants ODD parity, that is 1
+ * when the number of set bits is EVEN (a full fold gives the usual parity,
+ * so invert it). */
+static nir_def *
+dgc_parity(nir_builder *b, nir_def *x)
+{
+   x = nir_ixor(b, x, nir_ushr(b, x, nir_imm_int(b, 16)));
+   x = nir_ixor(b, x, nir_ushr(b, x, nir_imm_int(b, 8)));
+   x = nir_ixor(b, x, nir_ushr(b, x, nir_imm_int(b, 4)));
+   x = nir_ixor(b, x, nir_ushr(b, x, nir_imm_int(b, 2)));
+   x = nir_ixor(b, x, nir_ushr(b, x, nir_imm_int(b, 1)));
+   return nir_ixor(b, nir_iand(b, x, nir_imm_int(b, 1)),
+                   nir_imm_int(b, 1));
+}
+
+/* pm4_pkt4_hdr(reg, cnt), with reg always <= 0x3ffff for us. */
+static nir_def *
+dgc_pkt4_hdr(nir_builder *b, nir_def *reg, nir_def *cnt)
+{
+   nir_def *regm = nir_iand(b, reg, nir_imm_int(b, 0x3ffff));
+   nir_def *hdr = nir_imm_int(b, 0x40000000);
+   hdr = nir_ior(b, hdr, cnt);
+   hdr = nir_ior(b, hdr, nir_ishl(b, dgc_parity(b, cnt), nir_imm_int(b, 7)));
+   hdr = nir_ior(b, hdr, nir_ishl(b, regm, nir_imm_int(b, 8)));
+   hdr = nir_ior(b, hdr, nir_ishl(b, dgc_parity(b, regm), nir_imm_int(b, 27)));
+   return hdr;
+}
+
+/* Address of dword off in the stream BO. */
+static inline nir_def *
+dgc_stream_addr(nir_builder *b, nir_def *stream_va, nir_def *off)
+{
+   return nir_iadd(b, stream_va,
+                   nir_ishl(b, nir_pack_64_2x32(
+                                  b, nir_vec2(b, off, nir_imm_int(b, 0))),
+                            dgc_imm64(b, 2)));
+}
+
+static void
+dgc_store(nir_builder *b, nir_def *value, nir_def *addr)
+{
+   nir_store_global(b, value, addr, .access = ACCESS_NON_READABLE,
+                    .align_mul = 4);
+}
+
+static void
+dgc_store4(nir_builder *b, nir_def *v0, nir_def *v1, nir_def *v2, nir_def *v3,
+           nir_def *addr)
+{
+   nir_store_global(b, nir_vec4(b, v0, v1, v2, v3), addr,
+                    .access = ACCESS_NON_READABLE, .align_mul = 16);
+}
+
+/* One thread of the preprocess shader builds one sequence. The stream offset
+ * of a sequence is i * dwords_per_seq, so the sequences are independent and
+ * split over the whole grid instead of a serial loop in a single thread. */
+#define DGC_PREPROCESS_WORKGROUP 64
+
+static VkResult
+tu_dgc_create_preprocess_shader(struct tu_device *dev)
+{
+   nir_builder _b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                   "dgc preprocess cs");
+   nir_builder *b = &_b;
+
+   _b.shader->options = ir3_get_compiler_options(dev->compiler);
+   _b.shader->info.workgroup_size[0] = DGC_PREPROCESS_WORKGROUP;
+   _b.shader->info.workgroup_size[1] = 1;
+   _b.shader->info.workgroup_size[2] = 1;
+
+   /* Parameters (31 dwords of push constants, see the comment above). */
+   nir_def *desc_va = dgc_pc_u64(b, 0);
+   nir_def *indirect_va = dgc_pc_u64(b, 8);
+   nir_def *count_lo = dgc_pc_u32(b, 16);
+   nir_def *count_hi = dgc_pc_u32(b, 20);
+   nir_def *count_va =
+      nir_pack_64_2x32(b, nir_vec2(b, count_lo, count_hi));
+   nir_def *stream_va = dgc_pc_u64(b, 24);
+   nir_def *max_count = dgc_pc_u32(b, 32);
+   nir_def *pc_base = dgc_pc_u32(b, 36);
+   nir_def *initiator = dgc_pc_u32(b, 40);
+   nir_def *multi1 = dgc_pc_u32(b, 44);
+   nir_def *idx_lo = dgc_pc_u32(b, 48);
+   nir_def *idx_hi = dgc_pc_u32(b, 52);
+   nir_def *max_idx = dgc_pc_u32(b, 56);
+   nir_def *multi_hdr = dgc_pc_u32(b, 60);
+   nir_def *multi_hdr6 = dgc_pc_u32(b, 64);
+   nir_def *initiator_nonidx = dgc_pc_u32(b, 68);
+   nir_def *multi1_nonidx = dgc_pc_u32(b, 72);
+   nir_def *exec_indirect_hdr = dgc_pc_u32(b, 76);
+   nir_def *cs_local_size = dgc_pc_u32(b, 80);
+   nir_def *load_state_hdr = dgc_pc_u32(b, 84);
+   nir_def *load_state_w0 = dgc_pc_u32(b, 88);
+   nir_def *params_va = dgc_pc_u64(b, 92);
+   nir_def *dp_subgroup_size = dgc_pc_u32(b, 100);
+   nir_def *dp_subgroup_shift = dgc_pc_u32(b, 104);
+   nir_def *load_state_addr_extra = dgc_pc_u32(b, 108);
+   nir_def *load_state_addr_off = dgc_pc_u32(b, 112);
+   nir_def *dwords_per_seq = dgc_pc_u32(b, 116);
+   nir_def *nop_dw = dgc_pc_u32(b, 120);
+   nir_def *ib_patch_lo = dgc_pc_u32(b, 124);
+   nir_def *ib_patch_hi = dgc_pc_u32(b, 128);
+   nir_def *ib_hdr_dw = dgc_pc_u32(b, 132);
+   nir_def *ib2_lo = dgc_pc_u32(b, 136);
+   nir_def *ib2_hi = dgc_pc_u32(b, 140);
+   nir_def *ib_chunks = dgc_pc_u32(b, 144);
+
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *one = nir_imm_int(b, 1);
+   nir_def *two = nir_imm_int(b, 2);
+   nir_def *three = nir_imm_int(b, 3);
+   nir_def *four = nir_imm_int(b, 4);
+   nir_def *five = nir_imm_int(b, 5);
+   nir_def *six = nir_imm_int(b, 6);
+   nir_def *seven = nir_imm_int(b, 7);
+   nir_def *eight = nir_imm_int(b, 8);
+   nir_def *nine = nir_imm_int(b, 9);
+   nir_def *ten = nir_imm_int(b, 10);
+
+   /* The descriptor: stride (0), token_count (4). */
+   nir_def *stride = nir_load_global(b, 1, 32, desc_va, .align_mul = 4);
+   nir_def *token_count =
+      nir_load_global(b, 1, 32, nir_iadd(b, desc_va, dgc_imm64(b, 4)),
+                      .align_mul = 4);
+
+   /* count = sequenceCountAddress != 0 ? min(load, max) : max. Never load
+    * from address 0: when the address is 0, load from the VA of the layout
+    * descriptor, which is valid, and throw the result away. */
+   nir_def *count_null =
+      nir_iand(b, nir_ieq_imm(b, count_lo, 0),
+               nir_ieq_imm(b, count_hi, 0));
+   nir_def *count;
+   {
+      nir_def *cv = nir_unpack_64_2x32(b, count_va);
+      nir_def *dv = nir_unpack_64_2x32(b, desc_va);
+      /* count_null == 0 <=> the address is valid. dgc_sel(m, a, b) is
+       * (m == 0) ? a : b. */
+      nir_def *safe_va =
+         nir_pack_64_2x32(
+            b,
+            nir_vec2(
+               b,
+               dgc_sel(b, count_null, nir_channels(b, cv, 0x1),
+                       nir_channels(b, dv, 0x1)),
+               dgc_sel(b, count_null, nir_channels(b, cv, 0x2),
+                       nir_channels(b, dv, 0x2))));
+      nir_def *count_loaded =
+         nir_load_global(b, 1, 32, safe_va, .align_mul = 4);
+      count = dgc_sel(b, count_null,
+                      nir_imin(b, count_loaded, max_count), max_count);
+   }
+
+   /* The loop-carried state (t the index of the token, off the current dword
+    * in the stream, k the dword of the push constant data) lives in NIR
+    * regs (the gl.Register idiom): nir_lower_reg_intrinsics_to_ssa turns
+    * them into SSA phis. IR3 does not understand load/store of
+    * nir_var_shader_temp (UNREACHABLE in emit_intrinsic,
+    * ir3_compiler_nir.c), so the idiom of carrying state in variables as
+    * RADV does does not work here. */
+   nir_def *reg_t = nir_decl_reg(b, 1, 32, 0);
+   nir_def *reg_off = nir_decl_reg(b, 1, 32, 0);
+   nir_def *reg_k = nir_decl_reg(b, 1, 32, 0);
+   /* What an INDEX_BUFFER token of the current sequence says about the index
+    * buffer, and whether there was one at all (0 or ~0). Every sequence runs
+    * every token of the layout, so these are reset per sequence and a
+    * DRAW_INDEXED can only see the token that precedes it. */
+   nir_def *reg_ib_lo = nir_decl_reg(b, 1, 32, 0);
+   nir_def *reg_ib_hi = nir_decl_reg(b, 1, 32, 0);
+   nir_def *reg_ib_max = nir_decl_reg(b, 1, 32, 0);
+   nir_def *reg_ib_bits = nir_decl_reg(b, 1, 32, 0);
+   nir_def *reg_ib_used = nir_decl_reg(b, 1, 32, 0);
+   /* One thread builds one sequence. DGC count is a prefix (0..count-1),
+    * so active sequences are already contiguous; no global compaction scan is
+    * needed. Inactive lanes NOP-fill their slot for prefetch safety. */
+   nir_def *tid = nir_channels(b, nir_load_local_invocation_id(b), 0x1);
+   nir_def *wgid = nir_channels(b, nir_load_workgroup_id(b), 0x1);
+   nir_def *i = nir_iadd(
+      b, nir_imul(b, wgid, nir_imm_int(b, DGC_PREPROCESS_WORKGROUP)), tid);
+   nir_def *active = nir_ult(b, i, count);
+   nir_def *seq_slot = i;
+   nir_def *active_total = count;
+   nir_def *seq_off =
+      nir_imul(b, seq_slot, nir_imul(b, dwords_per_seq, four));
+   nir_store_reg(b, nir_imul(b, i, dwords_per_seq), reg_off);
+
+   nir_def *orig_seq_off = nir_imul(b, i, nir_imul(b, dwords_per_seq, four));
+   struct nir_if *inactive_if = nir_push_if(b, nir_inot(b, active));
+   {
+      struct nir_if *in_range_if = nir_push_if(b, nir_ult(b, i, max_count));
+      {
+         nir_store_reg(b, zero, reg_k);
+         nir_loop *fill_loop = nir_push_loop(b);
+         {
+            nir_def *k = nir_load_reg(b, reg_k);
+            nir_break_if(b, nir_uge(b, k, dwords_per_seq));
+            nir_def *dword_off = nir_iadd(b, orig_seq_off, nir_imul(b, nir_u2u64(b, k), dgc_imm64(b, 4)));
+            dgc_store(b, nop_dw, nir_iadd(b, stream_va, dword_off));
+            nir_store_reg(b, nir_iadd(b, k, one), reg_k);
+         }
+         nir_pop_loop(b, fill_loop);
+      }
+      nir_pop_if(b, in_range_if);
+   }
+   nir_push_else(b, inactive_if);
+   {
+      nir_store_reg(b, nir_imul(b, seq_slot, dwords_per_seq), reg_off);
+      nir_store_reg(b, nir_imm_int(b, 0), reg_t);
+      nir_store_reg(b, nir_imm_int(b, 0), reg_ib_used);
+      nir_def *is = nir_imul(b, i, stride);
+      nir_def *seq = nir_iadd(
+         b, indirect_va,
+         nir_pack_64_2x32(b, nir_vec2(b, is, nir_imm_int(b, 0))));
+
+      nir_loop *tok_loop = nir_push_loop(b);
+      {
+         nir_def *t = nir_load_reg(b, reg_t);
+         nir_break_if(b, nir_uge(b, t, token_count));
+
+         nir_def *off = nir_load_reg(b, reg_off);
+         nir_def *tok_va = nir_iadd(
+            b, desc_va,
+            nir_iadd(b, nir_ishl(b, nir_pack_64_2x32(
+                                   b, nir_vec2(b, t, nir_imm_int(b, 0))),
+                                dgc_imm64(b, 4)),
+                     dgc_imm64(b, 16)));
+         nir_def *tok = nir_load_global(b, 4, 32, tok_va, .align_mul = 16);
+         nir_def *type = nir_channel(b, tok, 0);
+         nir_def *src = nir_channel(b, tok, 1);
+         nir_def *dst = nir_channel(b, tok, 2);
+         nir_def *size = nir_channel(b, tok, 3);
+         nir_def *src64 =
+            nir_pack_64_2x32(b, nir_vec2(b, src, nir_imm_int(b, 0)));
+
+         nir_def *is_pc =
+            nir_ior(b,
+                    nir_ieq_imm(b, type,
+                                VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT),
+                    nir_ieq_imm(b, type,
+                                VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_DATA_EXT));
+         nir_def *is_si =
+            nir_ior(b,
+                    nir_ieq_imm(b, type,
+                                VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT),
+                    nir_ieq_imm(b, type,
+                                VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_DATA_SEQUENCE_INDEX_EXT));
+         nir_def *is_draw =
+            nir_ior(b,
+                    nir_ieq_imm(b, type,
+                                VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT),
+                    nir_ieq_imm(b, type,
+                                VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT));
+         nir_def *is_dispatch =
+            nir_ieq_imm(b, type,
+                        VK_INDIRECT_COMMANDS_TOKEN_TYPE_DISPATCH_EXT);
+         nir_def *is_ib =
+            nir_ieq_imm(b, type,
+                        VK_INDIRECT_COMMANDS_TOKEN_TYPE_INDEX_BUFFER_EXT);
+
+         /* State dedup via subgroupShuffleUp can be added here for state-only
+          * token sequences; draw payloads are indirect-buffer driven and must not
+          * be deduped by token metadata alone. */
+
+         /* --- PC: a PKT4 write to SP_SHARED_CONSTANT_GFX --- */
+         struct nir_if *pcif = nir_push_if(b, is_pc);
+         {
+            nir_def *n = nir_ushr(b, size, nir_imm_int(b, 2));
+            nir_def *reg =
+               nir_iadd(b, pc_base, nir_ushr(b, dst, nir_imm_int(b, 2)));
+            dgc_store(b, dgc_pkt4_hdr(b, reg, n), dgc_stream_addr(b, stream_va, off));
+
+            /* Data: k = 0..n-1, read from seq + src + 4k and written to
+             * off + 1 + k (off itself does not move within a token). */
+            nir_store_reg(b, nir_imm_int(b, 0), reg_k);
+            nir_loop *k_loop = nir_push_loop(b);
+            {
+               nir_def *k = nir_load_reg(b, reg_k);
+               nir_break_if(b, nir_uge(b, k, n));
+
+               nir_def *src_addr =
+                  nir_iadd(b, seq,
+                           nir_iadd(b, src64,
+                                    nir_ishl(
+                                       b,
+                                       nir_pack_64_2x32(
+                                          b, nir_vec2(b, k, nir_imm_int(b, 0))),
+                                       dgc_imm64(b, 2))));
+               dgc_store(
+                  b, nir_load_global(b, 1, 32, src_addr, .align_mul = 4),
+                  dgc_stream_addr(
+                     b, stream_va, nir_iadd(b, off, nir_iadd(b, one, k))));
+               nir_store_reg(b, nir_iadd(b, k, one), reg_k);
+            }
+            nir_pop_loop(b, k_loop);
+         }
+         nir_pop_if(b, pcif);
+
+         /* --- SI: PKT4 + the index of the sequence (size == 4) --- */
+         struct nir_if *siif = nir_push_if(b, is_si);
+         {
+            nir_def *reg =
+               nir_iadd(b, pc_base, nir_ushr(b, dst, nir_imm_int(b, 2)));
+            dgc_store(b, dgc_pkt4_hdr(b, reg, one), dgc_stream_addr(b, stream_va, off));
+            dgc_store(b, i, dgc_stream_addr(b, stream_va, nir_iadd(b, off, one)));
+         }
+         nir_pop_if(b, siif);
+
+         /* --- INDEX_BUFFER: patches the DRAW_INDEXED of the sequence ---
+          *
+          * Both input modes describe the same four dwords of sequence data:
+          * the address of the index buffer, its size in bytes, and the format
+          * - a DXGI_FORMAT in the DXGI mode (the D3D12_INDEX_BUFFER_VIEW
+          * layout), a VkIndexType in the Vulkan one. All three are fields of
+          * CP_DRAW_INDIRECT_MULTI (the INDEX stripe of the INDEXED opcode), so
+          * the token writes no dwords of its own: it only says what the draw
+          * branch puts into that command instead of what the bound state
+          * would give it.
+          *
+          * What is not patched is PC_RESTART_INDEX: no token carries a
+          * restart index, so it keeps the value the bound state emitted -
+          * the one from vkCmdSetPrimitiveRestartIndex(), or the largest
+          * value of the index type bound with vkCmdBindIndexBuffer2() when
+          * the pipeline asks for that instead. A sequence that changes the
+          * index type with primitive restart enabled on a line list
+          * therefore compares against the old type's maximum. RADV leaves
+          * it alone for the same reason.
+          */
+         struct nir_if *ibif = nir_push_if(b, is_ib);
+         {
+            nir_def *data = nir_load_global(b, 4, 32, nir_iadd(b, seq, src64),
+                                            .align_mul = 4);
+            nir_def *fmt = nir_channel(b, data, 3);
+
+            /* a4xx_index_size, which is also the log2 of the index size in
+             * bytes: 8 bit is 0, 16 bit 1, 32 bit 2. Remember that dgc_sel()
+             * hands back its first value when the mask is zero, so the value
+             * for "not this format" comes first. */
+            nir_def *bits_dx =
+               dgc_sel(b, nir_ieq_imm(b, fmt, 0x2a /* DXGI_FORMAT_R32_UINT */),
+                       one, two);
+            bits_dx = dgc_sel(b,
+                              nir_ieq_imm(b, fmt, 0x3e /* DXGI_FORMAT_R8_UINT */),
+                              bits_dx, zero);
+            nir_def *bits_vk =
+               dgc_sel(b, nir_ieq_imm(b, fmt, VK_INDEX_TYPE_UINT32), one, two);
+            bits_vk = dgc_sel(b,
+                              nir_ieq_imm(b, fmt, VK_INDEX_TYPE_UINT8_KHR),
+                              bits_vk, zero);
+            /* dst_off is 1 for the DXGI mode, 0 for the Vulkan one, see
+             * tu_dgc_build_gpu_layout(). */
+            nir_def *bits = dgc_sel(b, nir_ieq_imm(b, dst, 1), bits_vk, bits_dx);
+
+            nir_store_reg(b, nir_channel(b, data, 0), reg_ib_lo);
+            nir_store_reg(b, nir_channel(b, data, 1), reg_ib_hi);
+            /* MAX_INDICES is the bound of the buffer, so size / index size is
+             * the tightest value the token allows - the byte size means the
+             * same in both modes. */
+            nir_store_reg(b, nir_ushr(b, nir_channel(b, data, 2), bits),
+                          reg_ib_max);
+            nir_store_reg(b, bits, reg_ib_bits);
+            nir_store_reg(b, nir_imm_int(b, 0xffffffffu), reg_ib_used);
+         }
+         nir_pop_if(b, ibif);
+
+         /* --- DRAW / DRAW_INDEXED: CP_DRAW_INDIRECT_MULTI --- */
+         nir_def *is_draw_idx =
+            nir_ieq_imm(b, type,
+                        VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT);
+         struct nir_if *dif = nir_push_if(b, is_draw);
+         {
+            /* The payload does NOT inline the draw command: the CP reads
+             * the Vulkan format (indexCount/instanceCount/firstIndex/
+             * firstVertex/firstInstance) at VA = seq + src itself, like the
+             * regular tu_CmdDraw{Indexed}Indirect. The two payloads differ:
+             * the indexed one is 9 dwords (index VA + max), the other 6. */
+            nir_def *cmd_parts =
+               nir_unpack_64_2x32(b, nir_iadd(b, seq, src64));
+            /* dgc_sel(m, a, b) is (m == 0) ? a : b, so a is the value for
+             * the non-indexed DRAW and b the one for DRAW_INDEXED. */
+            nir_def *hdr =
+               dgc_sel(b, is_draw_idx, multi_hdr6, multi_hdr);
+            nir_def *init =
+               dgc_sel(b, is_draw_idx, initiator_nonidx, initiator);
+            nir_def *m1 = dgc_sel(b, is_draw_idx, multi1_nonidx, multi1);
+
+            /* An INDEX_BUFFER token earlier in the sequence overrides the
+             * bound index buffer, and with it the index type, which is the
+             * INDEX_SIZE field of the initiator word the CPU filled in from
+             * vkCmdBindIndexBuffer2(). ib_used is a 32-bit mask, so the
+             * selects here are nir_icsel_eqz() itself: (m == 0) ? bound :
+             * token. */
+            nir_def *ib_used = nir_load_reg(b, reg_ib_used);
+            nir_def *init_bound = init;
+            init = nir_icsel_eqz(
+               b, ib_used, init_bound,
+               nir_ior(b,
+                       nir_iand(b, init_bound,
+                                nir_imm_int(b,
+                                   ~CP_DRAW_INDX_OFFSET_0_INDEX_SIZE__MASK)),
+                       nir_ishl(b, nir_load_reg(b, reg_ib_bits),
+                                nir_imm_int(b,
+                                   CP_DRAW_INDX_OFFSET_0_INDEX_SIZE__SHIFT))));
+
+            dgc_store(b, hdr, dgc_stream_addr(b, stream_va, off));
+            dgc_store(b, init,
+                      dgc_stream_addr(b, stream_va, nir_iadd(b, off, one)));
+            dgc_store(b, m1,
+                      dgc_stream_addr(b, stream_va, nir_iadd(b, off, two)));
+            dgc_store(b, one, /* drawCount = 1 */
+                      dgc_stream_addr(b, stream_va, nir_iadd(b, off, three)));
+
+            struct nir_if *didx_if = nir_push_if(b, is_draw_idx);
+            {
+               /* The index buffer: what the token says, or what the bound
+                * state says when the sequence has no INDEX_BUFFER token. */
+               dgc_store(b,
+                         nir_icsel_eqz(b, ib_used, idx_lo,
+                                       nir_load_reg(b, reg_ib_lo)),
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, four)));
+               dgc_store(b,
+                         nir_icsel_eqz(b, ib_used, idx_hi,
+                                       nir_load_reg(b, reg_ib_hi)),
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, five)));
+               dgc_store(b,
+                         nir_icsel_eqz(b, ib_used, max_idx,
+                                       nir_load_reg(b, reg_ib_max)),
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, six)));
+               dgc_store(b, nir_channels(b, cmd_parts, 0x1),
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, seven)));
+               dgc_store(b, nir_channels(b, cmd_parts, 0x2),
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, eight)));
+               dgc_store(b, stride,
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, nine)));
+            }
+            nir_pop_if(b, didx_if);
+
+            struct nir_if *dnonidx_if =
+               nir_push_if(b, nir_ieq_imm(b, type,
+                                          VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT));
+            {
+               dgc_store(b, nir_channels(b, cmd_parts, 0x1),
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, four)));
+               dgc_store(b, nir_channels(b, cmd_parts, 0x2),
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, five)));
+               dgc_store(b, stride,
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, six)));
+            }
+            nir_pop_if(b, dnonidx_if);
+         }
+         nir_pop_if(b, dif);
+
+         /* --- DISPATCH: CP_EXEC_CS_INDIRECT, grid from memory ---
+          *
+          * The group counts stay in memory and the CP fetches them, which
+          * is what lets a grid that is only known on the GPU launch a
+          * shader. The memory is the per-sequence driver params block
+          * written below, so the same three dwords also give the bound
+          * pipeline its gl_NumWorkGroups; the CP_LOAD_STATE6 in the stream
+          * reloads them once per sequence, because the sequences of one
+          * command buffer can have different grids.
+          */
+         struct nir_if *dspif = nir_push_if(b, is_dispatch);
+         {
+            nir_def *src_addr = nir_iadd(b, seq, src64);
+            nir_def *gx = nir_load_global(b, 1, 32, src_addr, .align_mul = 4);
+            nir_def *gy =
+               nir_load_global(b, 1, 32, nir_iadd(b, src_addr, dgc_imm64(b, 4)),
+                               .align_mul = 4);
+            nir_def *gz =
+               nir_load_global(b, 1, 32, nir_iadd(b, src_addr, dgc_imm64(b, 8)),
+                               .align_mul = 4);
+
+            nir_def *slot =
+               nir_iadd(b, params_va,
+                        nir_pack_64_2x32(
+                           b, nir_vec2(
+                                 b,
+                                 nir_imul(
+                                    b, i,
+                                    nir_imm_int(b, TU_DGC_CS_PARAMS_SLOT *
+                                                  sizeof(uint32_t))),
+                                 nir_imm_int(b, 0))));
+
+            /* Write the whole block, so that nothing stale is left in it:
+             * the fields the sequence does not drive are constants the CPU
+             * knows. Zeroed here rather than by the CPU, because the BO is
+             * never mapped. */
+            for (uint32_t d = 0; d < TU_DGC_CS_PARAMS_SLOT; d++) {
+               nir_def *val = nir_imm_int(b, 0);
+               if (d == IR3_DP_CS(num_work_groups_x))
+                  val = gx;
+               else if (d == IR3_DP_CS(num_work_groups_y))
+                  val = gy;
+               else if (d == IR3_DP_CS(num_work_groups_z))
+                  val = gz;
+               else if (d == IR3_DP_CS(subgroup_size))
+                  val = dp_subgroup_size;
+               else if (d == IR3_DP_CS(subgroup_id_shift))
+                  val = dp_subgroup_shift;
+               dgc_store(b, val, nir_iadd(b, slot, dgc_imm64(b, d * 4)));
+            }
+
+            /* The two packets of the sequence, in the order the CP runs
+             * them: first the load that puts this sequence's group counts
+             * where the shader reads them, then the launch that fetches the
+             * grid from the same block. Everything in them but the address
+             * of the block is a constant the CPU passes in. */
+            nir_def *slot_parts = nir_unpack_64_2x32(b, slot);
+            nir_def *slot_lo = nir_channels(b, slot_parts, 0x1);
+            nir_def *slot_hi = nir_channels(b, slot_parts, 0x2);
+
+            dgc_store(b, load_state_hdr,
+                      dgc_stream_addr(b, stream_va, off));
+            dgc_store(b, load_state_w0,
+                      dgc_stream_addr(b, stream_va, nir_iadd(b, off, one)));
+
+            /* The UBO descriptor is two dwords longer than the indirect
+             * pointer, and the address goes correspondingly later. Where it
+             * goes at +4, the two dwords before it are part of the load;
+             * where it goes at +2, the two after it are CP_NOP, so that the
+             * sequence keeps the one length the layout promises. */
+            struct nir_if *ubo_if =
+               nir_push_if(b, nir_ieq(b, load_state_addr_off, four));
+            {
+               dgc_store(b, nir_imm_int(b, 0),
+                         dgc_stream_addr(b, stream_va, nir_iadd(b, off, two)));
+               dgc_store(b, nir_imm_int(b, 0),
+                         dgc_stream_addr(b, stream_va,
+                                         nir_iadd(b, off, three)));
+            }
+            nir_push_else(b, ubo_if);
+            {
+               dgc_store(b, nop_dw,
+                         dgc_stream_addr(b, stream_va,
+                                         nir_iadd(b, off, four)));
+               dgc_store(b, nop_dw,
+                         dgc_stream_addr(b, stream_va,
+                                         nir_iadd(b, off, five)));
+            }
+            nir_pop_if(b, ubo_if);
+
+            dgc_store(b, slot_lo,
+                      dgc_stream_addr(b, stream_va,
+                                      nir_iadd(b, off, load_state_addr_off)));
+            dgc_store(b, nir_ior(b, slot_hi, load_state_addr_extra),
+                      dgc_stream_addr(b, stream_va,
+                                      nir_iadd(b, off,
+                                               nir_iadd(b,
+                                                        load_state_addr_off,
+                                                        one))));
+
+            dgc_store(b, exec_indirect_hdr,
+                      dgc_stream_addr(b, stream_va,
+                                      nir_iadd(b, off, nir_imm_int(b,
+                                            TU_DGC_DISPATCH_EXEC_HDR))));
+            dgc_store(b, nir_imm_int(b, 0),
+                      dgc_stream_addr(b, stream_va,
+                                      nir_iadd(b, off, nir_imm_int(b,
+                                            TU_DGC_DISPATCH_EXEC_HDR + 1))));
+            dgc_store(b, slot_lo,
+                      dgc_stream_addr(b, stream_va,
+                                      nir_iadd(b, off, nir_imm_int(b,
+                                            TU_DGC_DISPATCH_EXEC_ADDR))));
+            dgc_store(b, slot_hi,
+                      dgc_stream_addr(b, stream_va,
+                                      nir_iadd(b, off, nir_imm_int(b,
+                                            TU_DGC_DISPATCH_EXEC_ADDR + 1))));
+            dgc_store(b, cs_local_size,
+                      dgc_stream_addr(b, stream_va,
+                                      nir_iadd(b, off, nir_imm_int(b,
+                                            TU_DGC_DISPATCH_EXEC_LOCAL_SIZE))));
+         }
+         nir_pop_if(b, dspif);
+
+         /* How far the token advances in the sequence, matching
+          * dwords_per_seq in the descriptor: 1 + n for a push constant, 2
+          * for a sequence index, 7 or 10 for a draw, TU_DGC_DISPATCH_DWORDS
+          * for a dispatch, and nothing for an index buffer, which only
+          * patches the draw. */
+         /* dgc_sel(m, a, b) = (m == 0) ? a : b, so the first value is the
+          * one for the type that compares unequal. */
+         nir_def *draw_dw = dgc_sel(b, is_draw_idx, seven, ten);
+         nir_def *other_dw =
+            dgc_sel(b, is_dispatch, five,
+                    nir_imm_int(b, TU_DGC_DISPATCH_DWORDS));
+         nir_def *non_pc_si_dw = dgc_sel(b, is_draw, other_dw, draw_dw);
+         nir_def *dw =
+            dgc_sel(b, is_ib,
+                    dgc_sel(b, is_pc,
+                            dgc_sel(b, is_si, non_pc_si_dw, two),
+                            nir_iadd(b, one, nir_ushr(b, size,
+                                                      nir_imm_int(b, 2)))),
+                    zero);
+         nir_store_reg(b, nir_iadd(b, off, dw), reg_off);
+         nir_store_reg(b, nir_iadd(b, t, one), reg_t);
+      }
+      nir_pop_loop(b, tok_loop);
+   }
+   nir_pop_if(b, inactive_if);
+
+   /* Patch the CP_INDIRECT_BUFFER size dword in IB1 so ROQ reads only the
+    * active prefix of the stream. The slot is emitted by the CPU per execute
+    * and is one-shot for that emission. Thread 0 writes count * dwords_per_seq;
+    * count 0 makes the packet a harmless empty IB.
+    */
+   nir_def *active_size = nir_imul(b, active_total, dwords_per_seq);
+   nir_def *ib_patch_va =
+      nir_pack_64_2x32(b, nir_vec2(b, ib_patch_lo, ib_patch_hi));
+   nir_def *ib_patch_valid = nir_ior(b, nir_ine_imm(b, ib_patch_lo, 0),
+                                     nir_ine_imm(b, ib_patch_hi, 0));
+   /* A740: patch one-shot IB1 slots as flat IB2 chunks. Each slot is
+    * preinitialized as safe CP_NOP(cnt=3); overwrite with CP_INDIRECT_BUFFER
+    * only when chunk_size > 0. Never emit size==0. */
+   struct nir_if *patch_if = nir_push_if(b, nir_ieq(b, i, zero));
+   {
+      struct nir_if *patch_valid_if = nir_push_if(b, ib_patch_valid);
+      {
+         nir_store_reg(b, zero, reg_k);
+         nir_loop *chunk_loop = nir_push_loop(b);
+         {
+            nir_def *ci = nir_load_reg(b, reg_k);
+            nir_break_if(b, nir_uge(b, ci, ib_chunks));
+            nir_def *chunk_off = nir_imul(b, ci, nir_imm_int(b, 0xFFFFF));
+            nir_def *remaining = nir_isub(b, active_size, chunk_off);
+            nir_def *has_chunk = nir_ult(b, chunk_off, active_size);
+            nir_def *chunk_size = nir_bcsel(b, has_chunk,
+                                            nir_umin(b, remaining, nir_imm_int(b, 0xFFFFF)),
+                                            zero);
+            nir_def *slot_va = nir_iadd(b, ib_patch_va,
+                                        nir_ishl(b, nir_u2u64(b, nir_imul(b, ci, nir_imm_int(b, 4))),
+                                                 dgc_imm64(b, 2)));
+            nir_def *ib2_chunk_lo = nir_iadd(b, ib2_lo, nir_imul(b, chunk_off, four));
+            struct nir_if *emit_if = nir_push_if(b, nir_ine_imm(b, chunk_size, 0));
+            {
+               dgc_store4(b, ib_hdr_dw, ib2_chunk_lo, ib2_hi, chunk_size, slot_va);
+            }
+            nir_pop_if(b, emit_if);
+            nir_store_reg(b, nir_iadd(b, ci, one), reg_k);
+         }
+         nir_pop_loop(b, chunk_loop);
+      }
+      nir_pop_if(b, patch_valid_if);
+   }
+   nir_pop_if(b, patch_if);
+
+   struct tu_shader_key key = {};
+   struct ir3_shader_key ir3_key = {};
+   struct tu_shader_info info = {};
+   /* NIR regs to SSA phis: IR3 does not know load/store of
+    * nir_var_shader_temp (UNREACHABLE in emit_intrinsic), but it does know
+    * phis (OPC_META_PHI). */
+   nir_lower_reg_intrinsics_to_ssa(_b.shader);
+   tu_lower_nir(dev, _b.shader, &key, &ir3_key, &info);
+
+   dgc_preprocess_layout.push_constant_size = 37 * sizeof(uint32_t);
+
+   struct tu_shader *shader = NULL;
+   VkResult result =
+      tu_shader_create(dev, &shader, _b.shader, &key, &info, &ir3_key,
+                       "dgc-preprocess-cs", 27, &dgc_preprocess_layout, false);
+   if (result != VK_SUCCESS)
+      return result;
+
+   dev->dgc_preprocess_shader = shader;
+   return VK_SUCCESS;
+}
+
+/* Emits the dispatch of the preprocess shader into the given stream: the
+ * prologue of tu_dispatch, but with another shader and into somebody else's
+ * cs. The grid has one thread per sequence (rounded up to whole groups),
+ * sized by max_count so a GPU-resident sequenceCountAddress works; a thread
+ * past the real count fills its slot with CP_NOP instead of building a
+ * sequence. */
+template <chip CHIP>
+static void
+tu_dgc_emit_preprocess_dispatch(struct tu_cmd_buffer *cmd,
+                                struct tu_cs *cs,
+                                struct tu_shader *shader,
+                                uint32_t max_count)
+{
+   /* Clean bits pending on the active cache are emitted into the same
+    * stream, as the prologue of tu_dispatch does through
+    * tu_emit_cache_flush. */
+   struct tu_cache_state *cache =
+      cmd->state.pass ? &cmd->state.renderpass_cache : &cmd->state.cache;
+   tu_clean_all_pending(cache);
+   tu6_emit_flushes<CHIP>(cmd, cs, cache);
+
+   const uint16_t *local_size = shader->variant->local_size;
+   const uint32_t ngroups =
+      MAX2(1u, DIV_ROUND_UP(max_count, (uint32_t)local_size[0]));
+
+   struct tu_dispatch_info info = {
+      .blocks = {ngroups, 1, 1},
+   };
+
+   tu_cs_emit_state_ib(cs, shader->state);
+   tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
+   tu_emit_compute_driver_params<CHIP>(cmd, cs, &info);
+   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+
+   tu_cs_emit_regs(
+      cs,
+      SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
+                          .localsizex = local_size[0] - 1,
+                          .localsizey = local_size[1] - 1,
+                          .localsizez = local_size[2] - 1),
+      SP_CS_NDRANGE_1(CHIP, .globalsize_x = local_size[0] * ngroups),
+      SP_CS_NDRANGE_2(CHIP, .globaloff_x = 0),
+      SP_CS_NDRANGE_3(CHIP, .globalsize_y = local_size[1]),
+      SP_CS_NDRANGE_4(CHIP, .globaloff_y = 0),
+      SP_CS_NDRANGE_5(CHIP, .globalsize_z = local_size[2]),
+      SP_CS_NDRANGE_6(CHIP, .globaloff_z = 0));
+   if (CHIP >= A7XX)
+      tu_cs_emit_regs(
+         cs,
+         SP_CS_NDRANGE_7(CHIP, .localsizex = local_size[0] - 1,
+                             .localsizey = local_size[1] - 1,
+                             .localsizez = local_size[2] - 1));
+
+   tu_cs_emit_pkt7(cs, CP_EXEC_CS, 4);
+   tu_cs_emit(cs, 0x00000000);
+   tu_cs_emit(cs, CP_EXEC_CS_1_NGROUPS_X(ngroups));
+   tu_cs_emit(cs, CP_EXEC_CS_2_NGROUPS_Y(1));
+   tu_cs_emit(cs, CP_EXEC_CS_3_NGROUPS_Z(1));
+}
+
+static inline uint64_t
+tu_dgc_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+template <chip CHIP>
+static void
+tu_dgc_execute(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *state_cmd,
+               VkBool32 isPreprocessed, bool preprocess_only,
+               const VkGeneratedCommandsInfoEXT *pInfo)
+{
+   struct tu_device *dev = cmd->device;
+   struct tu_cmd_buffer *s = state_cmd ? state_cmd : cmd;
+   (void)s;
+   VK_FROM_HANDLE(tu_indirect_command_layout, layout,
+                  pInfo->indirectCommandsLayout);
+
+   const bool dgc_time = TU_DEBUG(DGC_TIME);
+   uint64_t t0 = 0, t_bo = 0, t_map = 0, t_fill = 0, t_shader = 0, t_pc = 0,
+            t_patch = 0, t_done = 0;
+   if (dgc_time)
+      t0 = tu_dgc_now_ns();
+   const bool explicit_preprocess =
+      (layout->vk.usage & VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT) != 0;
+
+   /* A second look: Create was supposed to reject everything but
+    * PC/SI/IB/DRAW/DRAW_INDEXED/DISPATCH. Dropping work silently here is worse
+    * than an error on the command buffer. */
+   const uint32_t supported_dgc_info =
+      BITFIELD_BIT(MESA_VK_DGC_PC) | BITFIELD_BIT(MESA_VK_DGC_SI) |
+      BITFIELD_BIT(MESA_VK_DGC_IB) |
+      BITFIELD_BIT(MESA_VK_DGC_DRAW) |
+      BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED) |
+      BITFIELD_BIT(MESA_VK_DGC_DISPATCH);
+   if ((layout->vk.dgc_info & ~supported_dgc_info) != 0 ||
+       layout->unsupported_tokens != 0 || layout->vk.token_count == 0) {
+      vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT,
+                "DGC Execute: tokens the translator does not implement "
+                "(dgc_info=0x%x, supported=0x%x, unsupported=%u)",
+                layout->vk.dgc_info, supported_dgc_info,
+                layout->unsupported_tokens);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   /* DRAW and DRAW_INDEXED in one layout are not supported: initiator,
+    * multi1 and multi_hdr are per-layout (one set of push constants) and
+    * cannot describe both kinds of draw at a time. */
+   if ((layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW)) &&
+       (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED))) {
+      vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT,
+                "DGC Execute: mixed DRAW/DRAW_INDEXED tokens are unsupported "
+                "(draw params are shared per layout)");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   bool has_draw =
+      (layout->vk.dgc_info &
+       (BITFIELD_BIT(MESA_VK_DGC_DRAW) |
+        BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED))) != 0;
+   const bool is_compute =
+      (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DISPATCH)) != 0;
+
+   /* The active stream: draw_cs inside a renderpass, otherwise cs. */
+   struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
+   bool in_rp = cs == &cmd->draw_cs;
+
+   const uint32_t stride = layout->vk.stride;
+   const uint32_t dwords_per_seq = layout->dwords_per_seq;
+   uint32_t max_count = pInfo->maxSequenceCount;
+   if (max_count == 0)
+      max_count = (uint32_t)(pInfo->indirectAddressSize / stride);
+   if (max_count == 0)
+      max_count = 1;
+
+   if (explicit_preprocess && isPreprocessed) {
+      uint64_t stream_va = pInfo->preprocessAddress;
+      uint64_t stream_size = (uint64_t)max_count * dwords_per_seq * sizeof(uint32_t);
+      struct tu_bo *stream_bo = NULL;
+      mtx_lock(&dev->bo_mutex);
+      util_sparse_array_foreach(&dev->bo_map, struct tu_bo, bo) {
+         if (bo->size && stream_va >= bo->iova &&
+             stream_va - bo->iova + stream_size <= bo->size) {
+            stream_bo = bo;
+            break;
+         }
+      }
+      mtx_unlock(&dev->bo_mutex);
+      if (!stream_bo) {
+         vk_errorf(cmd, VK_ERROR_OUT_OF_HOST_MEMORY,
+                   "DGC Execute: preprocessed stream BO not found for iova 0x%llx",
+                   (unsigned long long)stream_va);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+
+      if (in_rp && has_draw) {
+         const bool indexed_draw =
+            (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED)) != 0;
+         const struct tu_pipeline *gfx_pipe =
+            cmd->state.pipeline[VK_PIPELINE_BIND_POINT_GRAPHICS];
+         bool need_draw_common =
+            cmd->state.last_draw_indexed != indexed_draw ||
+            !cmd->state.last_vs_params.empty ||
+            (cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS) ||
+            !BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
+            cmd->state.last_dgc_draw_layout != layout ||
+            cmd->state.last_dgc_draw_pipeline != gfx_pipe;
+         if (need_draw_common) {
+            tu6_emit_empty_vs_params<CHIP>(cmd);
+            tu6_draw_common<CHIP>(cmd, cs, indexed_draw, 0);
+            cmd->state.last_dgc_draw_layout = layout;
+            cmd->state.last_dgc_draw_pipeline = gfx_pipe;
+         }
+      } else if (!in_rp && is_compute) {
+         struct tu_dispatch_info dinfo = {};
+         tu_compute_state_emit<CHIP>(cmd, cs, &dinfo);
+      }
+
+      uint32_t offset = (uint32_t)(stream_va - stream_bo->iova);
+      struct tu_cs_entry entry = {
+         .bo = stream_bo,
+         .size = (uint32_t)MIN2(stream_size, (uint64_t)UINT32_MAX),
+         .offset = offset,
+      };
+      tu_cs_emit_ib(cs, &entry);
+      if (dgc_time) {
+         uint64_t t_done = tu_dgc_now_ns();
+         fprintf(stderr,
+                 "dgc_time: total=%" PRIu64 " us validate=0 bo=0 map=0 fill=0 setup=0 patch=0 dispatch=0 seq=%u preprocessed=1\n",
+                 (t_done - t0) / 1000, max_count);
+      }
+      return;
+   }
+
+   /* A740 fast path: draw-only layouts with no state changes execute the
+    * game indirect buffer directly via hardware CP_DRAW_INDIRECT_MULTI. No
+    * preprocess shader, no generated PM4 stream, and hardware VSC culling. */
+   const uint32_t fast_dgc_info =
+      BITFIELD_BIT(MESA_VK_DGC_DRAW) | BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED);
+   const bool dgc_fast =
+      !is_compute && has_draw && !preprocess_only &&
+      (layout->vk.dgc_info & ~fast_dgc_info) == 0 &&
+      pInfo->indirectExecutionSet == VK_NULL_HANDLE &&
+      !(explicit_preprocess && isPreprocessed);
+   if (dgc_fast) {
+      const bool indexed =
+         (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED)) != 0;
+      const uint32_t limit = tu_indirect_draw_max_count<CHIP>(stride);
+      const struct tu_pipeline *gfx_pipe =
+         cmd->state.pipeline[VK_PIPELINE_BIND_POINT_GRAPHICS];
+      const bool need_draw_common =
+         cmd->state.last_draw_indexed != indexed ||
+         !cmd->state.last_vs_params.empty ||
+         (cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS) ||
+         !BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
+         cmd->state.last_dgc_draw_layout != layout ||
+         cmd->state.last_dgc_draw_pipeline != gfx_pipe;
+
+      if (need_draw_common) {
+         tu6_emit_empty_vs_params<CHIP>(cmd);
+         if (cmd->device->physical_device->info->props.indirect_draw_wfm_quirk)
+            draw_wfm(cmd);
+         tu6_draw_common<CHIP>(cmd, cs, indexed, 0);
+         cmd->state.last_dgc_draw_layout = layout;
+         cmd->state.last_dgc_draw_pipeline = gfx_pipe;
+      }
+
+      const uint32_t dst_off = vs_params_offset(cmd);
+      const bool indirect_count = pInfo->sequenceCountAddress != 0;
+      if (indirect_count || max_count <= limit) {
+         if (dst_off)
+            tu6_emit_vs_params(cmd, cs, 0, 0, 0, 0, true);
+
+         if (indexed) {
+            const uint32_t count_dwords = indirect_count ? 11 : 9;
+            tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, count_dwords);
+            tu_cs_emit(cs, tu_draw_initiator(s, DI_SRC_SEL_DMA));
+            tu_cs_emit(cs,
+               A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(
+                  indirect_count ? INDIRECT_OP_INDIRECT_COUNT_INDEXED
+                                 : INDIRECT_OP_INDEXED) |
+               A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(dst_off));
+            tu_cs_emit(cs, max_count);
+            tu_cs_emit_qw(cs, s->state.index_va);
+            tu_cs_emit(cs, s->state.max_index_count);
+            tu_cs_emit_qw(cs, pInfo->indirectAddress);
+            if (indirect_count)
+               tu_cs_emit_qw(cs, pInfo->sequenceCountAddress);
+            tu_cs_emit(cs, stride);
+         } else {
+            const uint32_t count_dwords = indirect_count ? 8 : 6;
+            tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, count_dwords);
+            tu_cs_emit(cs, tu_draw_initiator(s, DI_SRC_SEL_AUTO_INDEX));
+            tu_cs_emit(cs,
+               A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(
+                  indirect_count ? INDIRECT_OP_INDIRECT_COUNT
+                                 : INDIRECT_OP_NORMAL) |
+               A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(dst_off));
+            tu_cs_emit(cs, max_count);
+            tu_cs_emit_qw(cs, pInfo->indirectAddress);
+            if (indirect_count)
+               tu_cs_emit_qw(cs, pInfo->sequenceCountAddress);
+            tu_cs_emit(cs, stride);
+         }
+      } else {
+         /* Large fixed-count draw-only DGC: split into limit-sized native
+          * CP_DRAW_INDIRECT_MULTI packets directly over the game buffer. */
+         uint32_t remaining = max_count;
+         uint64_t indirect_va = pInfo->indirectAddress;
+         uint32_t draw_id_offset = 0;
+         while (remaining > 0) {
+            const uint32_t chunk = MIN2(remaining, limit);
+            if (dst_off)
+               tu6_emit_vs_params(cmd, cs, 0, 0, 0, draw_id_offset, true);
+            if (indexed) {
+               tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 9);
+               tu_cs_emit(cs, tu_draw_initiator(s, DI_SRC_SEL_DMA));
+               tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |
+                              A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(dst_off));
+               tu_cs_emit(cs, chunk);
+               tu_cs_emit_qw(cs, s->state.index_va);
+               tu_cs_emit(cs, s->state.max_index_count);
+               tu_cs_emit_qw(cs, indirect_va);
+               tu_cs_emit(cs, stride);
+            } else {
+               tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
+               tu_cs_emit(cs, tu_draw_initiator(s, DI_SRC_SEL_AUTO_INDEX));
+               tu_cs_emit(cs, A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
+                              A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(dst_off));
+               tu_cs_emit(cs, chunk);
+               tu_cs_emit_qw(cs, indirect_va);
+               tu_cs_emit(cs, stride);
+            }
+            remaining -= chunk;
+            indirect_va += (uint64_t)chunk * stride;
+            draw_id_offset += chunk;
+         }
+      }
+
+      trace_end_draw(&cmd->rp_trace, cs);
+      if (dgc_time) {
+         uint64_t t_done = tu_dgc_now_ns();
+         fprintf(stderr,
+                 "dgc_time: total=%" PRIu64 " us fast=1 seq=%u%s\n",
+                 (t_done - t0) / 1000, max_count,
+                 indirect_count ? " indirect_count=1" : "");
+      }
+      return;
+   }
+
+   /* The stream BO holds max_count sequences. The preprocess shader writes
+    * every dword of it: the packets of a sequence up to the count, CP_NOP
+    * past it. Whatever follows the last real packet is not executed, but it
+    * still has to be valid PM4 in case the CP prefetches it. */
+   const uint64_t stream_size64 =
+      (uint64_t)max_count * dwords_per_seq * sizeof(uint32_t);
+   if (stream_size64 > TU_DGC_MAX_DEVICE_MEM || dwords_per_seq == 0) {
+      vk_errorf(cmd, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                "DGC Execute: stream too large (%llu bytes)",
+                (unsigned long long)stream_size64);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   const uint32_t stream_size = (uint32_t)stream_size64;
+   uint64_t t1 = dgc_time ? tu_dgc_now_ns() : 0;
+
+   struct tu_bo *stream_bo = NULL;
+   uint32_t stream_off = 0;
+   if (explicit_preprocess) {
+      /* The shader is the only writer of the stream, through the VA of the
+       * preprocess buffer, so the buffer never needs a CPU mapping here. */
+      uint64_t preprocess_va = pInfo->preprocessAddress;
+      mtx_lock(&dev->bo_mutex);
+      util_sparse_array_foreach(&dev->bo_map, struct tu_bo, bo) {
+         if (bo->size && preprocess_va >= bo->iova &&
+             preprocess_va - bo->iova + stream_size <= bo->size) {
+            stream_bo = bo;
+            break;
+         }
+      }
+      mtx_unlock(&dev->bo_mutex);
+      if (!stream_bo) {
+         vk_errorf(cmd, VK_ERROR_OUT_OF_HOST_MEMORY,
+                   "DGC Execute: preprocess buffer not found or too small");
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      stream_off = (uint32_t)(preprocess_va - stream_bo->iova);
+   } else {
+      const uint32_t stream_align = 64;
+      stream_off = align(cmd->dgc_stream.offset, stream_align);
+      if (!cmd->dgc_stream.bo || stream_off + stream_size > cmd->dgc_stream.size) {
+         if (cmd->dgc_stream.bo) {
+            tu_bo_finish(dev, cmd->dgc_stream.bo);
+            cmd->dgc_stream = (decltype(cmd->dgc_stream)){};
+         }
+         uint32_t bo_size = MAX2(stream_size, 256u * 1024u);
+         bo_size = align(bo_size, 4096);
+         struct tu_bo *new_bo = NULL;
+         if (tu_bo_init_new(dev, NULL, &new_bo, bo_size, TU_BO_ALLOC_NO_FLAGS,
+                            "dgc stream ring") != VK_SUCCESS) {
+            if (new_bo)
+               tu_bo_finish(dev, new_bo);
+            vk_errorf(cmd, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                      "DGC Execute: stream BO allocation failed");
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+         cmd->dgc_stream.bo = new_bo;
+         cmd->dgc_stream.size = bo_size;
+         cmd->dgc_stream.offset = 0;
+         stream_off = 0;
+      }
+      stream_bo = cmd->dgc_stream.bo;
+      cmd->dgc_stream.offset = stream_off + stream_size;
+   }
+   if (dgc_time) {
+      t_bo = tu_dgc_now_ns();
+      t_map = t_bo;
+      t_fill = t_map;
+   }
+   const struct tu_dgc_bo stream_dgc_bo = {
+      .bo = stream_bo,
+      .name = explicit_preprocess ? "dgc preprocess stream" : "command stream",
+      .dwords = stream_size / sizeof(uint32_t),
+      .offset_dwords = stream_off / sizeof(uint32_t),
+   };
+   if (!explicit_preprocess)
+      util_dynarray_append(&cmd->dgc_bos, stream_dgc_bo);
+
+   /* The internal preprocess shader, created on demand. */
+   if (!dev->dgc_preprocess_shader &&
+       tu_dgc_create_preprocess_shader(dev) != VK_SUCCESS) {
+      vk_errorf(cmd, VK_ERROR_DEVICE_LOST,
+                "DGC Execute: failed to create the preprocess shader");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
+      return;
+   }
+   struct tu_shader *ps = dev->dgc_preprocess_shader;
+   if (dgc_time)
+      t_shader = tu_dgc_now_ns();
+   const struct tu_push_constant_range *pcr = &ps->const_state.push_consts;
+   if (pcr->type != IR3_PUSH_CONSTS_SHARED_PREAMBLE) {
+      vk_errorf(cmd, VK_ERROR_DEVICE_LOST,
+                "DGC Execute: preprocess shader PC range is not a shared "
+                "preamble (type=%d)",
+                (int)pcr->type);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
+      return;
+   }
+
+   /* PC tokens target the push constant range of the bound pipeline. */
+
+   /* An execution set needs a layout built with an EXECUTION_SET token, which
+    * this driver refuses at create
+    * (VUID-VkGeneratedCommandsInfoEXT-indirectCommandsLayout-10241), and there
+    * is nothing it could be honoured with anyway - see
+    * tu_CreateIndirectExecutionSetEXT(). */
+   if (pInfo->indirectExecutionSet != VK_NULL_HANDLE) {
+      vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT,
+                "DGC Execute: indirect execution sets are not supported");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   /* Which pipeline the sequences are built for comes with the call: with no
+    * execution set, the shader state of the sequences is the pipeline of a
+    * VkGeneratedCommandsPipelineInfoEXT in pNext
+    * (VUID-VkGeneratedCommandsInfoEXT-indirectExecutionSet-11080). Everything
+    * below reads the state of the bound pipeline instead - the initiator word,
+    * the driver params a DISPATCH repeats, and the draw state forced out before
+    * the stream, which is what the generated draws replay - so bind the named
+    * pipeline when the command buffer holds another one. vkd3d needs this: when
+    * it patches the stream on the command buffer it also executes it on, it
+    * ends the render pass and invalidates the bound pipeline before generating.
+    *
+    * Binding dirties the program, the descriptors and the constants, so the
+    * pipeline that is bound already is left alone; the pointer compared
+    * against is only written by vkCmdBindPipeline() and cleared wherever the
+    * command buffer forgets its state. With neither a pipeline nor shader
+    * objects - the second half of that VU - the bound state stays, which is
+    * what it was before the extension was used at all, and what validation
+    * reports as the application error it is.
+    */
+   const VkGeneratedCommandsPipelineInfoEXT *pipe_info =
+      vk_find_struct_const(pInfo->pNext, GENERATED_COMMANDS_PIPELINE_INFO_EXT);
+   if (pipe_info && pipe_info->pipeline != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(tu_pipeline, seq_pipeline, pipe_info->pipeline);
+      const VkPipelineBindPoint bp = is_compute
+                                        ? VK_PIPELINE_BIND_POINT_COMPUTE
+                                        : VK_PIPELINE_BIND_POINT_GRAPHICS;
+      if (seq_pipeline != s->state.pipeline[bp]) {
+         if (TU_DEBUG(DGC_DUMP)) {
+            fprintf(stderr, "dgc: binding the pipeline named by the call; "
+                            "the bound one is %s\n",
+                    s->state.pipeline[bp] ? "another" : "none");
+         }
+         tu_CmdBindPipeline(tu_cmd_buffer_to_handle(s), bp,
+                            pipe_info->pipeline);
+      }
+   } else if (vk_find_struct_const(pInfo->pNext,
+                                   GENERATED_COMMANDS_SHADER_INFO_EXT)) {
+      vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT,
+                "DGC Execute: binding shader objects is not supported (no "
+                "VK_EXT_shader_object in this driver)");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+
+   /* What the DISPATCH token needs from the bound compute pipeline: the
+    * local size goes into CP_EXEC_CS_INDIRECT and the driver params load is
+    * repeated per sequence, both of which the preprocess shader writes into
+    * the stream. Read it here, because the preprocess dispatch below
+    * overwrites the bound pipeline. */
+   uint32_t cs_local_size = 0;
+   uint32_t load_state_hdr = 0, load_state_w0 = 0, load_state_addr_extra = 0;
+   uint32_t load_state_addr_off = TU_DGC_DISPATCH_LOAD_ADDR_UBO;
+   uint32_t dp_subgroup_size = 0, dp_subgroup_shift = 0;
+   if (is_compute) {
+      const struct tu_shader *shader = s->state.shaders[MESA_SHADER_COMPUTE];
+      if (!shader) {
+         vk_errorf(cmd, VK_NOT_READY,
+                   "DGC Execute: DISPATCH token without a bound compute "
+                   "pipeline");
+         vk_command_buffer_set_error(&cmd->vk, VK_NOT_READY);
+         return;
+      }
+
+      const struct ir3_shader_variant *variant = shader->variant;
+      const struct ir3_const_state *const_state = variant->const_state;
+      const uint16_t *local_size = variant->local_size;
+
+      /* CP_EXEC_CS_INDIRECT takes the local size minus one, the group counts
+       * it reads from memory are the number of workgroups. */
+      cs_local_size =
+         A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX(local_size[0] - 1) |
+         A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(local_size[1] - 1) |
+         A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(local_size[2] - 1);
+
+      /* The group counts are driver params, which the SP reads out of the
+       * const state, so every sequence loads its own block. Where the chip
+       * loads the driver params through the preamble they live in a UBO and
+       * the load is a descriptor for the whole block; where they are
+       * uploaded into the const state instead, as
+       * tu_emit_compute_driver_params() does for vkCmdDispatchIndirect(), the
+       * load points at the group counts alone. The two differ in where the
+       * address goes and in how long the packet is, so the shader is told
+       * which one to write; the shorter one pads the tail of the sequence
+       * with CP_NOP itself. */
+      const bool preamble = cmd->device->physical_device->info->props
+                               .load_shader_consts_via_preamble;
+      if (preamble) {
+         const uint32_t num_consts = const_state->driver_params_ubo.size;
+         if (num_consts > 0) {
+            load_state_hdr =
+               pm4_pkt7_hdr(tu6_stage2opcode(MESA_SHADER_COMPUTE), 5);
+            load_state_w0 =
+               CP_LOAD_STATE6_0_DST_OFF(const_state->driver_params_ubo.idx) |
+               CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) |
+               CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+               CP_LOAD_STATE6_0_STATE_BLOCK(
+                  tu6_stage2shadersb(MESA_SHADER_COMPUTE)) |
+               CP_LOAD_STATE6_0_NUM_UNIT(1);
+            /* The size of the UBO is part of the descriptor's high dword, as
+             * in tu_emit_compute_driver_params(). */
+            load_state_addr_extra =
+               A6XX_UBO_1_SIZE(DIV_ROUND_UP(num_consts, 4));
+         } else {
+            /* Nothing to reload; the NOP swallows the payload of the packet
+             * the sequence still leaves room for. */
+            load_state_hdr = pm4_pkt7_hdr(CP_NOP, 5);
+         }
+      } else if (ir3_const_can_upload(&const_state->allocs,
+                                     IR3_CONST_ALLOC_DRIVER_PARAMS,
+                                     variant->constlen)) {
+         load_state_addr_off = TU_DGC_DISPATCH_LOAD_ADDR_CONST;
+         load_state_hdr =
+            pm4_pkt7_hdr(tu6_stage2opcode(MESA_SHADER_COMPUTE), 3);
+         load_state_w0 =
+            CP_LOAD_STATE6_0_DST_OFF(
+               const_state->allocs
+                  .consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4) |
+            CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+            CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
+            CP_LOAD_STATE6_0_STATE_BLOCK(
+               tu6_stage2shadersb(MESA_SHADER_COMPUTE)) |
+            CP_LOAD_STATE6_0_NUM_UNIT(1);
+      } else {
+         /* The driver params of this pipeline never come from memory, so
+          * there is nothing to reload: the grid still comes from the
+          * sequence, but gl_NumWorkGroups and gl_WorkGroupID keep the value
+          * the CPU uploaded. */
+         load_state_addr_off = TU_DGC_DISPATCH_LOAD_ADDR_CONST;
+         load_state_hdr = pm4_pkt7_hdr(CP_NOP, 3);
+      }
+
+      dp_subgroup_size = variant->info.subgroup_size;
+      dp_subgroup_shift = util_logbase2(dp_subgroup_size);
+   }
+
+   /* The preprocess shader fills the per-sequence driver params blocks in
+    * before the stream runs, so they have to exist already. */
+   uint64_t params_iova = 0;
+   if (is_compute) {
+      VkResult result = tu_dgc_cs_params_alloc(cmd, max_count, &params_iova);
+      if (result != VK_SUCCESS) {
+         vk_errorf(cmd, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                   "DGC Execute: %u dispatch sequences overflow the driver "
+                   "params limit",
+                   max_count);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+   }
+
+   uint32_t pc_base = 0;
+   if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_PC)) {
+      const struct tu_push_constant_range *bound =
+         has_draw ? &s->state.program.shared_consts :
+         (s->state.shaders[MESA_SHADER_COMPUTE] ?
+            &s->state.shaders[MESA_SHADER_COMPUTE]->const_state.push_consts :
+            NULL);
+      if (!bound || bound->type != IR3_PUSH_CONSTS_SHARED_PREAMBLE) {
+         vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT,
+                   "DGC Execute: bound pipeline PC range is not a shared "
+                   "preamble");
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      pc_base = SP_SHARED_CONSTANT_GFX_REG(CHIP, bound->lo_dwords).reg;
+   }
+
+   /* The draw parameters, on the CPU side, from the bound state. Both
+    * variants are passed: the shader branches on the type of the token, and
+    * mixing DRAW with DRAW_INDEXED in one layout is not allowed, see the
+    * validation above. */
+   const bool indexed =
+      (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED)) != 0;
+   uint32_t initiator_idx = 0, multi1_idx = 0, multi_hdr_idx = 0;
+   uint32_t initiator_nonidx = 0, multi1_nonidx = 0, multi_hdr_nonidx = 0;
+   if (has_draw) {
+      tu6_emit_empty_vs_params<CHIP>(cmd);
+      initiator_idx = tu_draw_initiator(s, DI_SRC_SEL_DMA);
+      initiator_nonidx = tu_draw_initiator(s, DI_SRC_SEL_AUTO_INDEX);
+      multi1_idx =
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_params_offset(cmd));
+      multi1_nonidx =
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_params_offset(cmd));
+      multi_hdr_idx = pm4_pkt7_hdr(CP_DRAW_INDIRECT_MULTI, 9);
+      multi_hdr_nonidx = pm4_pkt7_hdr(CP_DRAW_INDIRECT_MULTI, 6);
+   }
+
+   /* The preprocess shader's push constants, 37 dwords: the application's
+    * are saved here and put back after the dispatch. Extra dwords carry the
+    * IB1 slot iova, CP_INDIRECT_BUFFER header, IB2 iova, and max chunk count
+    * for A740 flat IB2 chunking (20-bit size limit). */
+   const uint32_t pc_off = pcr->lo_dwords;
+   const uint32_t pc_span = MAX2(37, pcr->dwords);
+   if (pc_off + pc_span > MAX_PUSH_CONSTANTS_SIZE / 4) {
+      vk_errorf(cmd, VK_ERROR_DEVICE_LOST,
+                "DGC Execute: preprocess PC range does not fit "
+                "(lo=%u span=%u)",
+                pc_off, pc_span);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_DEVICE_LOST);
+      return;
+   }
+   uint32_t pc_saved[MAX_PUSH_CONSTANTS_SIZE / 4];
+   memcpy(pc_saved, cmd->push_constants + pc_off, pc_span * sizeof(uint32_t));
+
+   uint32_t *pc = cmd->push_constants + pc_off;
+   const uint64_t desc_va = layout->bo->iova;
+   const uint64_t indirect_va = pInfo->indirectAddress;
+   const uint64_t count_va = pInfo->sequenceCountAddress;
+   const uint64_t stream_va = stream_bo->iova + stream_off;
+   if (dgc_time)
+      t_pc = tu_dgc_now_ns();
+   pc[0] = (uint32_t)desc_va;
+   pc[1] = (uint32_t)(desc_va >> 32);
+   pc[2] = (uint32_t)indirect_va;
+   pc[3] = (uint32_t)(indirect_va >> 32);
+   pc[4] = (uint32_t)count_va;
+   pc[5] = (uint32_t)(count_va >> 32);
+   pc[6] = (uint32_t)stream_va;
+   pc[7] = (uint32_t)(stream_va >> 32);
+   pc[8] = max_count;
+   pc[9] = pc_base;
+   /* DRAW_INDEXED: payload of 9 dwords (index VA + max + cmd VA + stride). */
+   pc[10] = initiator_idx;
+   pc[11] = multi1_idx;
+   pc[12] = (uint32_t)s->state.index_va;
+   pc[13] = (uint32_t)(s->state.index_va >> 32);
+   pc[14] = s->state.max_index_count;
+   pc[15] = multi_hdr_idx;
+   /* DRAW: payload of 6 dwords (cmd VA + stride, no index fields). */
+   pc[16] = multi_hdr_nonidx;
+   pc[17] = initiator_nonidx;
+   pc[18] = multi1_nonidx;
+   /* DISPATCH: the packet headers the shader copies into the stream, plus the
+    * block the per-sequence driver params go into. Only the address of that
+    * block differs between sequences, which the shader works out itself, so
+    * everything else is a constant the CPU knows: what the two packets are
+    * built from, and what goes on top of the block address in the load. */
+   pc[19] = pm4_pkt7_hdr(CP_EXEC_CS_INDIRECT, 4);
+   pc[20] = cs_local_size;
+   pc[21] = load_state_hdr;
+   pc[22] = load_state_w0;
+   pc[23] = (uint32_t)params_iova;
+   pc[24] = (uint32_t)(params_iova >> 32);
+   pc[25] = dp_subgroup_size;
+   pc[26] = dp_subgroup_shift;
+   pc[27] = load_state_addr_extra;
+   pc[28] = load_state_addr_off;
+   pc[29] = dwords_per_seq;
+   pc[30] = pm4_pkt7_hdr(CP_NOP, 0);
+   pc[31] = 0;
+   pc[32] = 0;
+   pc[33] = 0;
+   pc[34] = 0;
+   pc[35] = 0;
+   pc[36] = 0;
+
+   if (TU_DEBUG(DGC_DUMP)) {
+      fprintf(stderr,
+              "dgc: %u tokens, %u dwords per sequence, up to %u sequences, "
+              "%u byte stream at %#llx into %s\n",
+              layout->vk.token_count, dwords_per_seq, max_count, stream_size,
+              (unsigned long long)stream_va, in_rp ? "draw_cs" : "cs");
+      fprintf(stderr,
+              "dgc: sequences at %#llx, count at %#llx, layout at %#llx, "
+              "push constants at %#x\n",
+              (unsigned long long)indirect_va, (unsigned long long)count_va,
+              (unsigned long long)desc_va, pc_base);
+      if (is_compute) {
+         fprintf(stderr,
+                 "dgc: dispatch driver params at %#llx, local size %#x, load "
+                 "%#x %#x, address at +%u, extra %#x\n",
+                 (unsigned long long)params_iova, cs_local_size,
+                 load_state_hdr, load_state_w0, load_state_addr_off,
+                 load_state_addr_extra);
+      }
+   }
+
+   if (dgc_time)
+      t_patch = tu_dgc_now_ns();
+   /* The dispatch, with the compute state of the application saved around
+    * it: our kernel only lives for the duration of this emit. */
+   struct tu_shader *saved_cs = s->state.shaders[MESA_SHADER_COMPUTE];
+   const struct tu_draw_state saved_load_state = cmd->state.compute_load_state;
+   const uint32_t saved_dirty = s->state.dirty;
+   s->state.shaders[MESA_SHADER_COMPUTE] = ps;
+   cmd->state.compute_load_state = (struct tu_draw_state) {};
+   s->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   tu_dgc_emit_preprocess_dispatch<CHIP>(cmd, cs, ps, max_count);
+
+   /* A740 barrier: make preprocess shader writes visible to CP/ROQ before
+    * executing the patched IB1 slot. Keep this as a strict ordering boundary;
+    * the slot itself is a separate IB1 chunk emitted after WFI. */
+   {
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_DEPTH);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_COLOR);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_DEPTH);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+      tu_cs_emit_wfi(cs);
+   }
+
+   /* Put the state of the application back. The push constants go back
+    * before any draw state is emitted: the tu_emit_consts inside
+    * tu6_draw_common copies cmd->push_constants into the graphics preamble
+    * when it is called. */
+   s->state.shaders[MESA_SHADER_COMPUTE] = saved_cs;
+   cmd->state.compute_load_state = saved_load_state;
+   memcpy(cmd->push_constants + pc_off, pc_saved,
+          pc_span * sizeof(uint32_t));
+
+   /* Force out every pending draw state of the application (VB/VS/
+    * DESC_SETS/consts/dynamic). The DRAW packet in the stream runs a draw of
+    * the application, and turnip emits draw state at draw time through the
+    * dirty bits: without this the VS reads its VBOs through a stale address
+    * and faults on translation. The regular entry point of a draw does the
+    * same, with draw_count = 0 because the count comes from the stream as it
+    * does for an indirect draw, and that path also emits the empty vs_params
+    * from tu6_emit_empty_vs_params.
+    *
+    * For explicit-preprocess-only recording, the command buffer may have no
+    * render pass; draw state is emitted when the preprocessed stream is
+    * executed. */
+   if (has_draw && in_rp) {
+      /* A740 GMEM/SYSMEM: heavy general DGC with frequent state changes in a
+       * render pass prefers SYSMEM (single pass). This is a conservative hint;
+       * if the render pass decision is already finalized, it cannot be changed. */
+      const bool heavy_general_dgc =
+         (layout->vk.dgc_info & (BITFIELD_BIT(MESA_VK_DGC_PC) |
+                                 BITFIELD_BIT(MESA_VK_DGC_SI) |
+                                 BITFIELD_BIT(MESA_VK_DGC_IB))) != 0;
+      if (heavy_general_dgc && cmd->state.pass && !cmd->state.rp.disable_gmem) {
+         cmd->state.rp.disable_gmem = true;
+         cmd->state.rp.force_render_mode_reason =
+            "A740: prefer SYSMEM for heavy general DGC in render pass";
+      }
+
+      const struct tu_pipeline *gfx_pipe =
+         cmd->state.pipeline[VK_PIPELINE_BIND_POINT_GRAPHICS];
+      bool need_draw_common =
+         cmd->state.last_draw_indexed != indexed ||
+         !cmd->state.last_vs_params.empty ||
+         (cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS) ||
+         !BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
+         cmd->state.last_dgc_draw_layout != layout ||
+         cmd->state.last_dgc_draw_pipeline != gfx_pipe;
+      if (need_draw_common) {
+         tu6_draw_common<CHIP>(cmd, cs, indexed, 0);
+         /* draw_common clears the marker; restore it for this implicit DGC. */
+         cmd->state.last_dgc_draw_layout = layout;
+         cmd->state.last_dgc_draw_pipeline = gfx_pipe;
+      }
+   } else if (is_compute && !in_rp) {
+      /* The preprocess dispatch loaded its own pipeline over the one the
+       * application bound, which vkCmdBindPipeline() did with a single state
+       * IB, and its own descriptor sets over the ones the application bound.
+       * Load the program again, and force the descriptor sets to be loaded
+       * with it, so that the dispatches in the stream run the application's
+       * shader over the application's buffers. */
+      tu_cs_emit_state_ib(cs, saved_cs->state);
+      s->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+
+      struct tu_dispatch_info dinfo = {};
+      dinfo.params_iova = params_iova;
+      tu_compute_state_emit<CHIP>(cmd, cs, &dinfo);
+   }
+
+   /* tu6_draw_common legitimately cleared the graphics dirty bits: it
+    * emitted the state. Leaving them cleared is what keeps the application
+    * from emitting it all twice; the compute bit, cleared for our own
+    * dispatch, is restored for the same reason. For a compute layout the
+    * application's state was just emitted above, so the bit stays cleared. */
+   if (!is_compute)
+      s->state.dirty |= saved_dirty & TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   else {
+      cmd->state.last_dgc_draw_layout = NULL;
+      cmd->state.last_dgc_draw_pipeline = NULL;
+   }
+
+   uint64_t ib_patch_iova = 0;
+   uint32_t ib_chunk_count = 0;
+   if (!preprocess_only) {
+      /* A740/ROQ: reserve one-shot 16B slots directly in IB1 (no nested IB).
+       * Slots are initialized as safe CP_NOP(cnt=3); preprocess overwrites
+       * active chunks with CP_INDIRECT_BUFFER. Place slots after WFI with NOP
+       * padding to reduce prefetch hazard before shader writes become visible. */
+      const uint64_t stream_iova = stream_bo->iova + stream_off;
+      const uint32_t max_ib_dwords = 0xFFFFFu;
+      ib_chunk_count = MAX2(1u, (stream_size / sizeof(uint32_t) + max_ib_dwords - 1) / max_ib_dwords);
+
+      tu_cs_emit_pkt7(cs, CP_NOP, 0x3ff);
+      for (unsigned i = 0; i < 0x3ff; i++)
+         tu_cs_emit(cs, 0);
+
+      while (tu_cs_get_cur_iova(cs) & 0xf)
+         tu_cs_emit_pkt7(cs, CP_NOP, 0);
+      ib_patch_iova = tu_cs_get_cur_iova(cs);
+      for (uint32_t c = 0; c < ib_chunk_count; c++) {
+         uint64_t chunk_iova = stream_iova + (uint64_t)c * max_ib_dwords * sizeof(uint32_t);
+         tu_cs_emit_pkt7(cs, CP_NOP, 3);
+         tu_cs_emit(cs, (uint32_t)chunk_iova);
+         tu_cs_emit(cs, (uint32_t)(chunk_iova >> 32));
+         tu_cs_emit(cs, 0);
+      }
+
+      pc[31] = (uint32_t)ib_patch_iova;
+      pc[32] = (uint32_t)(ib_patch_iova >> 32);
+      pc[33] = pm4_pkt7_hdr(CP_INDIRECT_BUFFER, 3);
+      pc[34] = (uint32_t)stream_iova;
+      pc[35] = (uint32_t)(stream_iova >> 32);
+      pc[36] = ib_chunk_count;
+   }
+   (void)ib_patch_iova;
+   if (dgc_time) {
+      t_done = tu_dgc_now_ns();
+      fprintf(stderr,
+              "dgc_time: total=%" PRIu64 " us validate=%" PRIu64
+              " bo=%" PRIu64 " map=%" PRIu64 " fill=%" PRIu64
+              " setup=%" PRIu64 " patch=%" PRIu64 " dispatch=%" PRIu64
+              " seq=%u%s\n",
+              (t_done - t0) / 1000, (t1 - t0) / 1000, (t_bo - t1) / 1000,
+              (t_map - t_bo) / 1000, (t_fill - t_map) / 1000,
+              (t_pc - t_shader) / 1000, (t_patch - t_pc) / 1000,
+              (t_done - t_patch) / 1000, max_count,
+              preprocess_only ? " preprocess=1" : "");
+   }
+}
+
+void
+tu_dgc_execute_generated_commands(struct tu_cmd_buffer *cmd,
+                                  VkBool32 isPreprocessed,
+                                  const VkGeneratedCommandsInfoEXT *pInfo)
+{
+   TU_CALLX(cmd->device, tu_dgc_execute)(cmd, cmd, isPreprocessed, false, pInfo);
+}
+
+void
+tu_dgc_preprocess_generated_commands(struct tu_cmd_buffer *cmd,
+                                     struct tu_cmd_buffer *state_cmd,
+                                     const VkGeneratedCommandsInfoEXT *pInfo)
+{
+   TU_CALLX(cmd->device, tu_dgc_execute)(cmd, state_cmd, VK_FALSE, true, pInfo);
+}
+TU_GENX(tu_dgc_execute);
+
+/* ---------------- DGC: the internal probe shader -------------------------
+ *
+ * Checks on hardware the premise of the whole GPU path: that a compute
+ * shader compiled by the driver can write a PM4 payload (four dwords, the
+ * CP_MEM_WRITE packet) to memory and the CP can run that payload through a
+ * CP_INDIRECT_BUFFER. The criterion is that the write of the shader is seen
+ * after the IB ran, with a marker the CPU reads.
+ *
+ * The parameters go through push constants, as in RADV (radv_dgc.c:831):
+ *   [0..1] destination VA, where the shader writes the payload, which is the
+ *          address of the argument buffer,
+ *   [2]    dword0 of the payload, the CP_MEM_WRITE header computed on the
+ *          CPU,
+ *   [3..4] VA of the marker buffer, what the CP_MEM_WRITE in the payload
+ *          writes to,
+ *   [5]    value of the marker.
+ */
+
+/* A fake layout with "push constants only", used for const_state alone
+ * (tu_lower_io and tu_shader_create read push_constant_size); it has no
+ * descriptor sets (num_sets = 0). Static, so it lives forever. */
+static struct tu_pipeline_layout dgc_probe_layout;
+
+static VkResult
+tu_dgc_probe_create_shader(struct tu_device *dev)
+{
+   nir_builder _b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "dgc probe cs");
+   nir_builder *b = &_b;
+
+   _b.shader->options = ir3_get_compiler_options(dev->compiler);
+   _b.shader->info.workgroup_size[0] = 64;
+
+   /* dst VA */
+   nir_def *va32 = nir_load_push_constant(b, 2, 32, nir_imm_int(b, 0),
+                                          .base = 0, .range = 8);
+   nir_def *va = nir_pack_64_2x32(b, va32);
+
+   /* The payload: four dwords, the CP_MEM_WRITE packet.
+    *
+    * The units of a static .base in the tu lowering are dwords (base -=
+    * lo_dwords, base += offset_vec4*4), while the byte offset of the dynamic
+    * part goes into src and is divided by 4 inside lower_load_push_constant
+    * (ushr src, 2), which is exactly how nir_lower_explicit_io produces it
+    * from SPIR-V (.base = 0 there, the bytes in src). A .base of 8, in bytes,
+    * would read dword 8 (c2.x) instead of dword 2, past the copied STSC
+    * range. */
+   nir_def *payload = nir_load_push_constant(b, 4, 32, nir_imm_int(b, 8),
+                                             .base = 0, .range = 24);
+
+   /* Only the first thread writes: 64 identical stores to one address would
+    * be a race with no benefit. */
+   nir_def *id = nir_load_local_invocation_index(b);
+   struct nir_if *nif = nir_push_if(b, nir_ieq_imm(b, id, 0));
+   nir_store_global(b, payload, va, .access = ACCESS_NON_READABLE,
+                    .align_mul = 4);
+   nir_pop_if(b, nif);
+
+   struct tu_shader_key key = {};
+   struct ir3_shader_key ir3_key = {};
+   struct tu_shader_info info = {};
+   tu_lower_nir(dev, _b.shader, &key, &ir3_key, &info);
+
+   dgc_probe_layout.push_constant_size = 32;
+
+   struct tu_shader *shader = NULL;
+   VkResult result =
+      tu_shader_create(dev, &shader, _b.shader, &key, &info, &ir3_key,
+                       "dgc-probe-cs", 13, &dgc_probe_layout, false);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (TU_DEBUG(DGC_DUMP)) {
+      const struct tu_push_constant_range *pc = &shader->const_state.push_consts;
+      const struct ir3_const_state *ics = shader->variant->const_state;
+      fprintf(stderr,
+              "probe_shader: push_consts type=%d lo=%u dwords=%u "
+              "allocs.push.offset_vec4=%u constlen=%u shared_base_off=%u\n",
+              (int)pc->type, pc->lo_dwords, pc->dwords,
+              ics->allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS].offset_vec4,
+              shader->variant->constlen,
+              dev->compiler->shared_consts_base_offset);
+   }
+
+   dev->dgc_probe_shader = shader;
+   return VK_SUCCESS;
+}
+
+/* R1a: copies payload[3], the value the MEM_WRITE wrote, to marker[1]. It
+ * reads memory AFTER the barrier of the first dispatch, so if marker[1] ends
+ * up with that value, memory was fresh and visible to the SP after the
+ * barrier, and it is the CP/PFE path that reads the IB which saw something
+ * stale. */
+static VkResult
+tu_dgc_probe_create_verify_shader(struct tu_device *dev)
+{
+   nir_builder _b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                   "dgc probe verify cs");
+   nir_builder *b = &_b;
+
+   _b.shader->options = ir3_get_compiler_options(dev->compiler);
+   _b.shader->info.workgroup_size[0] = 64;
+
+   nir_def *src32 = nir_load_push_constant(b, 2, 32, nir_imm_int(b, 0),
+                                           .base = 0, .range = 8);
+   nir_def *dst32 = nir_load_push_constant(b, 2, 32, nir_imm_int(b, 8),
+                                           .base = 0, .range = 16);
+   nir_def *src = nir_pack_64_2x32(b, src32);
+   nir_def *dst = nir_pack_64_2x32(b, dst32);
+
+   nir_def *id = nir_load_local_invocation_index(b);
+   struct nir_if *nif = nir_push_if(b, nir_ieq_imm(b, id, 0));
+   nir_def *val = nir_load_global(b, 1, 32, src, .align_mul = 4);
+   nir_store_global(b, val, dst, .access = ACCESS_NON_READABLE,
+                    .align_mul = 4);
+   nir_pop_if(b, nif);
+
+   struct tu_shader_key key = {};
+   struct ir3_shader_key ir3_key = {};
+   struct tu_shader_info info = {};
+   tu_lower_nir(dev, _b.shader, &key, &ir3_key, &info);
+
+   struct tu_shader *shader = NULL;
+   VkResult result =
+      tu_shader_create(dev, &shader, _b.shader, &key, &info, &ir3_key,
+                       "dgc-probe-verify-cs", 20, &dgc_probe_layout, false);
+   if (result != VK_SUCCESS)
+      return result;
+
+   dev->dgc_probe_verify_shader = shader;
+   return VK_SUCCESS;
+}
+
+template <chip CHIP>
+static void
+dgc_probe_dispatch(struct tu_cmd_buffer *cmd, struct tu_buffer *buf,
+                   VkDeviceSize offset, struct tu_buffer *marker_buf,
+                   VkDeviceSize marker_offset, uint32_t value)
+{
+   struct tu_device *dev = cmd->device;
+
+   if ((offset | marker_offset) & 3)
+      return;
+
+   /* Created on demand: the test rig is single threaded, so no races. */
+   if (!dev->dgc_probe_shader &&
+       tu_dgc_probe_create_shader(dev) != VK_SUCCESS)
+      return;
+
+   struct tu_shader *shader = dev->dgc_probe_shader;
+   uint64_t dst_va = buf->bo->iova + offset;
+   uint64_t marker_va = marker_buf->bo->iova + marker_offset;
+
+   /* Push constants, see the comment above. */
+   memset(cmd->push_constants, 0, 8 * sizeof(uint32_t));
+   cmd->push_constants[0] = (uint32_t)dst_va;
+   cmd->push_constants[1] = (uint32_t)(dst_va >> 32);
+   cmd->push_constants[2] = pm4_pkt7_hdr(CP_MEM_WRITE, 3);
+   cmd->push_constants[3] = (uint32_t)marker_va;
+   cmd->push_constants[4] = (uint32_t)(marker_va >> 32);
+   cmd->push_constants[5] = value;
+
+   /* Bind the probe shader in place of a pipeline, the way
+    * tu_CmdBindPipeline would. Real DGC needs to save and restore the state
+    * around this; the spike does not, because the test dispatches nothing
+    * else. */
+   cmd->state.shaders[MESA_SHADER_COMPUTE] = shader;
+   tu_cs_emit_state_ib(&cmd->cs, shader->state);
+   cmd->state.compute_load_state = (struct tu_draw_state){};
+   cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+
+   struct tu_dispatch_info dispatch_info = {
+      .blocks = {1, 1, 1},
+   };
+   TU_CALLX(dev, tu_dispatch)(cmd, &dispatch_info);
+
+   /* The barrier "the shader wrote it -> read it from the IB": end the CS
+    * and get the payload out to memory, so that the CP sees it before the
+    * CP_INDIRECT_BUFFER. The expectation that an explicit WFI before the
+    * flush is needed was disproved by A/B: without a pre-WFI it passes
+    * reliably, and the bit itself costs +1..5 us.
+    *
+    * The barrier is the smallest set that measured correct (probe2 BENCH=N,
+    * M=1000, 3 runs; us/dispatch):
+    *
+    *   config                                      correctness   us
+    *   -----------------------------------------------------------------
+    *   no barrier                                  STALE, FAIL    2.2..4.3
+    *   CLEAN | WAIT_FOR_IDLE | WAIT_FOR_ME         PASS          4.1..8.4
+    *   the same plus an explicit pre-WFI           PASS          9.3..9.4
+    *   plus CACHE_INVALIDATE + WAIT_MEM_WRITES     PASS          9.8..10.2
+    *   the old NOP pad of 16384 dwords, no WFM     PASS        596..835
+    *
+    * Two conclusions, both about ordering rather than timing:
+    *  - CACHE_CLEAN is required: without it the CP reads memory and sees the
+    *    old value (tests L/N);
+    *  - WAIT_FOR_IDLE has to come AFTER CLEAN: CP_WAIT_FOR_ME only waits for
+    *    the PFP->ME FIFO to drain, that is for the ME to accept the CLEAN
+    *    packet, not for the data to be clean. Without a post-WFI the flush
+    *    counts as done before the data lands (tests D/G/E, FAIL).
+    *
+    * The NOP pad is only left as an A/B knob (DGC_PAD_N). It is a timing
+    * hack, its threshold floated (128 FAIL / 144 PASS / 152 FAIL), and the
+    * measurement showed it is expensive, by 60-150x. */
+   if (getenv("DGC_PRE_WFI"))
+      tu_cs_emit_wfi(&cmd->cs);
+
+   unsigned flush = TU_CMD_FLAG_CACHE_CLEAN |
+                    TU_CMD_FLAG_WAIT_FOR_IDLE |
+                    TU_CMD_FLAG_WAIT_FOR_ME;
+   const char *fl_env = getenv("DGC_FL");
+   if (fl_env)
+      flush = (unsigned)strtoul(fl_env, NULL, 0);
+   const char *no_wfm = getenv("DGC_NO_WFM");
+   if (no_wfm && atoi(no_wfm))
+      flush &= ~TU_CMD_FLAG_WAIT_FOR_ME;
+
+   cmd->state.cache.flush_bits |= flush;
+   tu_emit_cache_flush<CHIP>(cmd);
+
+   /* R1b: the distance from the barrier to the IB. If CP_INDIRECT_BUFFER on
+    * A7XX is the PFE variant, the prefetch engine, then the target of the IB
+    * is fetched when the packet is FETCHED from the stream rather than when
+    * it runs, and a fetch depth of tens of kB covers our 8-dword barrier, so
+    * the PFE reads memory before the CACHE_CLEAN. A NOP pad moves the fetch
+    * of the IB packet past the barrier, but that is a timing hack with a
+    * threshold that floats (128 dwords FAIL / 144 PASS / 152 FAIL), so the
+    * default is 0 and correctness rests on CP_WAIT_FOR_ME. DGC_PAD_N is left
+    * for A/B runs. */
+   {
+      int pad = 0;
+      const char *env = getenv("DGC_PAD_N");
+      if (env)
+         pad = atoi(env);
+      for (int i = 0; i < pad; i++)
+         tu_cs_emit_pkt7(&cmd->cs, CP_NOP, 0);
+   }
+
+   /* The CP_INDIRECT_BUFFER for the payload (four dwords; the buffer was
+    * filled with CP_NOP beforehand, so reading it stale runs harmless NOPs
+    * and the marker stays 0). */
+   struct tu_cs_entry entry = {
+      .bo = buf->bo,
+      .size = 4 * sizeof(uint32_t),
+      .offset = (uint32_t)offset,
+   };
+   tu_cs_emit_ib(&cmd->cs, &entry);
+
+   /* R1a: the verify dispatch. Push: [0..1] = VA of the payload, [2..3] = VA
+    * of marker+4. It writes marker[1] while the CP IB writes marker[0], so
+    * the two channels are independent. */
+   if (!dev->dgc_probe_verify_shader &&
+       tu_dgc_probe_create_verify_shader(dev) != VK_SUCCESS)
+      return;
+
+   uint64_t src_va = dst_va;           /* payload */
+   uint64_t dst_va2 = marker_va + 4;   /* marker[1] */
+
+   memset(cmd->push_constants, 0, 8 * sizeof(uint32_t));
+   cmd->push_constants[0] = (uint32_t)src_va;
+   cmd->push_constants[1] = (uint32_t)(src_va >> 32);
+   cmd->push_constants[2] = (uint32_t)dst_va2;
+   cmd->push_constants[3] = (uint32_t)(dst_va2 >> 32);
+
+   cmd->state.shaders[MESA_SHADER_COMPUTE] = dev->dgc_probe_verify_shader;
+   tu_cs_emit_state_ib(&cmd->cs, dev->dgc_probe_verify_shader->state);
+   cmd->state.compute_load_state = (struct tu_draw_state){};
+   cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+
+   struct tu_dispatch_info verify_info = {
+      .blocks = {1, 1, 1},
+   };
+   TU_CALLX(dev, tu_dispatch)(cmd, &verify_info);
+
+   /* Spike diagnostics: dump the whole cmd->cs. */
+   if (TU_DEBUG(DGC_DUMP)) {
+      unsigned n = (unsigned)(cmd->cs.cur - cmd->cs.start);
+      fprintf(stderr, "dgc_probe: shader=%p state.size=%u cs=%u dwords\n",
+              (void *)dev->dgc_probe_shader,
+              dev->dgc_probe_shader ? dev->dgc_probe_shader->state.size : 0, n);
+      for (unsigned i = 0; i < n && i < 600; i++)
+         fprintf(stderr, "%04x: %08x\n", i, cmd->cs.start[i]);
+   }
+}
+
+void
+tu_dgc_probe_dispatch(struct tu_cmd_buffer *cmd, struct tu_buffer *buf,
+                      VkDeviceSize offset, struct tu_buffer *marker_buf,
+                      VkDeviceSize marker_offset, uint32_t value)
+{
+   TU_CALLX(cmd->device, dgc_probe_dispatch)(cmd, buf, offset, marker_buf,
+                                             marker_offset, value);
 }
 
 template <chip CHIP>

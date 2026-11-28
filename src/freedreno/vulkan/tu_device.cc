@@ -9,13 +9,6 @@
 
 #include "tu_device.h"
 
-#ifdef MAJOR_IN_MKDEV
-#include <sys/mkdev.h>
-#endif
-#ifdef MAJOR_IN_SYSMACROS
-#include <sys/sysmacros.h>
-#endif
-
 #include "drm-uapi/drm_fourcc.h"
 #include "git_sha1.h"
 #include "perfcntrs/freedreno_perfcntr.h"
@@ -339,6 +332,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_descriptor_buffer = true,
       .EXT_descriptor_indexing = true,
       .EXT_device_address_binding_report = true,
+      .EXT_device_generated_commands = true,
       .EXT_device_memory_report = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
@@ -736,6 +730,10 @@ tu_get_features(struct tu_physical_device *pdevice,
 
    /* VK_EXT_device_address_binding_report */
    features->reportAddressBinding = true;
+
+   /* VK_EXT_device_generated_commands */
+   features->deviceGeneratedCommands = true;
+   features->dynamicGeneratedPipelineLayout = true;
 
    /* VK_EXT_device_memory_report */
    features->deviceMemoryReport = true;
@@ -1412,6 +1410,37 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->sampleLocationSubPixelBits = 4;
    props->variableSampleLocations = true;
 
+   /* VK_EXT_device_generated_commands. Limits follow ANV/RADV where the
+    * hardware does not constrain them; the translator sizes the stream
+    * itself (vkGetGeneratedCommandsMemoryRequirementsEXT), so
+    * maxIndirectSequenceCount is not a promise about memory. Turnip has no
+    * mesh/task shaders, so no MESH/TASK bits; see tu_dgc.cc for which token
+    * types translate.
+    *
+    * The two counts and the two binding stages are about indirect execution
+    * sets, and the driver binds nothing out of one: the EXECUTION_SET token is
+    * refused at layout create and there is no VK_EXT_shader_object, so a set
+    * has no way to be created (see tu_CreateIndirectExecutionSetEXT) and no
+    * way to be used. Saying 0 is what makes that visible to an application
+    * instead of a surprise at draw time; RADV says COMPUTE there because it
+    * does implement the binding for compute sets.
+    */
+   props->maxIndirectPipelineCount = 0;
+   props->maxIndirectShaderObjectCount = 0;
+   props->maxIndirectSequenceCount = 1 << 20; /* spec minimum */
+   props->maxIndirectCommandsTokenCount = 128;
+   props->maxIndirectCommandsTokenOffset = 64 * 1024;
+   props->maxIndirectCommandsIndirectStride = UINT32_MAX;
+   props->supportedIndirectCommandsInputModes =
+      VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT |
+      VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT;
+   props->supportedIndirectCommandsShaderStages =
+      VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
+   props->supportedIndirectCommandsShaderStagesPipelineBinding = 0;
+   props->supportedIndirectCommandsShaderStagesShaderBinding = 0;
+   props->deviceGeneratedCommandsTransformFeedback = false;
+   props->deviceGeneratedCommandsMultiDrawIndirectCount = false;
+
    /* VK_KHR_vertex_attribute_divisor */
    props->maxVertexAttribDivisor = UINT32_MAX;
    props->supportsNonZeroFirstInstance = true;
@@ -1840,17 +1869,6 @@ tu_physical_device_init(struct tu_physical_device *device,
       device->memory.type_count++;
    }
 
-   /* kgsl leaves local_major/minor zeroed, which is fine as it only ever
-    * exposes a single device.
-    */
-   device->memory_budget = vk_memory_budget_acquire(
-      makedev(device->local_major, device->local_minor));
-   if (!device->memory_budget) {
-      result = vk_startup_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
-                                 "memory budget alloc fail");
-      goto fail_free_name;
-   }
-
    /* Provide fallback UBWC config values if the kernel doesn't support
     * providing them. This should match what the kernel programs.
     */
@@ -1918,7 +1936,7 @@ tu_physical_device_init(struct tu_physical_device *device,
    if (result != VK_SUCCESS) {
       vk_startup_errorf(instance, result, "WSI init failure");
       vk_physical_device_finish(&device->vk);
-      goto fail_release_budget;
+      goto fail_free_name;
    }
 #endif
 
@@ -1936,8 +1954,6 @@ tu_physical_device_init(struct tu_physical_device *device,
 
    return VK_SUCCESS;
 
-fail_release_budget:
-   vk_memory_budget_release(device->memory_budget);
 fail_free_name:
    vk_free(&instance->vk.alloc, const_cast<char *>(device->name));
    return result;
@@ -1959,8 +1975,6 @@ tu_physical_device_finish(struct tu_physical_device *device)
 
    disk_cache_destroy(device->vk.disk_cache);
    vk_free(&device->instance->vk.alloc, const_cast<char *>(device->name));
-
-   vk_memory_budget_release(device->memory_budget);
 
    vk_physical_device_finish(&device->vk);
 }
@@ -3696,7 +3710,7 @@ _tu_destroy_memory(struct tu_device *device,
                   struct tu_device_memory *mem)
 {
    if (mem->bo) {
-      vk_memory_budget_sub(device->physical_device->memory_budget, 0,
+         vk_memory_budget_sub(device->physical_device->memory_budget, 0,
                            mem->bo->size);
       tu_bo_finish(device, mem->bo);
    }
