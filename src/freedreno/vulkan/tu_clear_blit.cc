@@ -3539,7 +3539,7 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
    } else if (is_swapped_format<CHIP>(src_format,
                                       src_image->layout[0].is_mutable) ||
               is_swapped_format<CHIP>(dst_format,
-                                      src_image->layout[0].is_mutable)) {
+                                      dst_image->layout[0].is_mutable)) {
       /* If either format has a non-identity swap, then we can't copy
        * to/from it.
        */
