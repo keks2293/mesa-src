@@ -3546,7 +3546,7 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
       use_staging_blit = true;
    } else if (!src_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
       src_format = dst_format;
-   } else if (!dst_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
+   } else if (!dst_image->layout[0].ubwc || dst_image->layout[0].is_mutable) {
       dst_format = src_format;
    } else {
       /* Both formats use UBWC and so neither can be reinterpreted.
