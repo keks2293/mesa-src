@@ -179,5 +179,23 @@ fd6_ubwc_compat_mode(const struct fd_dev_info *info, enum pipe_format format)
    }
 }
 
+/* Whether two formats share the UBWC storage of this device, so that one can
+ * be read as the other without decompressing first.  A generation with
+ * format-independent UBWC metadata (ubwc_all_formats_compatible) allows any
+ * pair; the older ones compress per compatibility type, which only holds for
+ * a type both formats are known to have.
+ */
+static inline bool
+fd6_ubwc_formats_compatible(const struct fd_dev_info *info,
+                            enum pipe_format a, enum pipe_format b)
+{
+   if (info->props.ubwc_all_formats_compatible)
+      return true;
+
+   enum fd6_ubwc_compat_type type = fd6_ubwc_compat_mode(info, a);
+   return type != FD6_UBWC_UNKNOWN_COMPAT &&
+          type == fd6_ubwc_compat_mode(info, b);
+}
+
 
 #endif

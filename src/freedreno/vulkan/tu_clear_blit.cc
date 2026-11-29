@@ -16,6 +16,7 @@
 
 #include "common/freedreno_gpu_event.h"
 #include "common/freedreno_lrz.h"
+#include "common/freedreno_ubwc.h"
 #include "ir3/ir3_nir.h"
 #include "tu_buffer.h"
 #include "tu_cmd_buffer.h"
@@ -3445,11 +3446,12 @@ is_swapped_format(enum pipe_format format, bool is_mutable)
  * versa). This should mirror the logic in fdl6_layout.
  */
 static bool
-image_is_r8g8(struct tu_image *image)
+image_is_r8g8(const struct tu_image *image)
 {
    return image->layout[0].cpp == 2 &&
       vk_format_get_nr_components(image->vk.format) == 2;
 }
+
 
 template <chip CHIP>
 static void
@@ -3525,35 +3527,40 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
        */
       src_format = PIPE_FORMAT_S8_UINT;
    } else if (!src_image->layout[0].tile_mode) {
-      /* If an image is linear, we can always safely reinterpret it with the
-       * other image's format and then do a regular blit.
-       */
       src_format = dst_format;
    } else if (!dst_image->layout[0].tile_mode) {
       dst_format = src_format;
-   } else if (image_is_r8g8(src_image) != image_is_r8g8(dst_image)) {
-      /* We can't currently copy r8g8 images to/from other cpp=2 images,
-       * due to the different tile layout.
-       */
+   } else if ((image_is_r8g8(src_image) && !src_image->layout[0].is_mutable) !=
+              (image_is_r8g8(dst_image) && !dst_image->layout[0].is_mutable)) {
       use_staging_blit = true;
-   } else if (is_swapped_format<CHIP>(src_format,
-                                      src_image->layout[0].is_mutable) ||
-              is_swapped_format<CHIP>(dst_format,
-                                      dst_image->layout[0].is_mutable)) {
-      /* If either format has a non-identity swap, then we can't copy
-       * to/from it.
-       */
+   } else if (is_swapped_format<CHIP>(src_format, src_image->layout[0].is_mutable) ||
+              is_swapped_format<CHIP>(dst_format, dst_image->layout[0].is_mutable)) {
       use_staging_blit = true;
-   } else if (!src_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
-      src_format = dst_format;
-   } else if (!dst_image->layout[0].ubwc || dst_image->layout[0].is_mutable) {
-      dst_format = src_format;
    } else {
-      /* Both formats use UBWC and so neither can be reinterpreted.
-       * TODO: We could do an in-place decompression of the dst instead.
-       */
-      perf_debug(cmd->device, "TODO: Do in-place UBWC decompression for UBWC->UBWC blits");
-      use_staging_blit = true;
+      const struct fd_dev_info *dev_info = cmd->device->physical_device->info;
+
+      if (!src_image->layout[0].ubwc || src_image->layout[0].is_mutable ||
+          (!dev_info->props.ubwc_all_formats_compatible &&
+           fd6_ubwc_formats_compatible(dev_info, src_format, dst_format))) {
+         src_format = dst_format;
+      } else if (!dst_image->layout[0].ubwc || dst_image->layout[0].is_mutable ||
+                 (!dev_info->props.ubwc_all_formats_compatible &&
+                  fd6_ubwc_formats_compatible(dev_info, dst_format, src_format))) {
+         dst_format = src_format;
+      } else {
+         use_staging_blit = true;
+         perf_debug(cmd->device,
+                    "copy_image_to_image: staging between UBWC formats "
+                    "%s -> %s (src ubwc=%u tile=%u, dst ubwc=%u tile=%u, "
+                    "%ux%ux%u, %u layers)",
+                    util_format_short_name(src_format),
+                    util_format_short_name(dst_format),
+                    src_image->layout[0].ubwc, src_image->layout[0].tile_mode,
+                    dst_image->layout[0].ubwc, dst_image->layout[0].tile_mode,
+                    info->extent.width, info->extent.height, info->extent.depth,
+                    vk_image_subresource_layer_count(&src_image->vk,
+                                                     &info->srcSubresource));
+      }
    }
 
    struct fdl6_view dst, src;
