@@ -2500,8 +2500,19 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
       tu_cs_emit_call(cs, dev->dbg_cmdbuf_stomp_cs);
    }
 
-   cmd->state.cache.pending_flush_bits &=
-      ~(TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_CACHE_INVALIDATE);
+   /* Clear pending flushes for the invalidates and wait that were just
+    * performed above. On A7XX+, the prologue also invalidates the CCU
+    * color/depth domains; on A6XX it only invalidates UCHE.
+    */
+   BITMASK_ENUM(tu_cmd_flush_bits) done_flushes =
+      TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_CACHE_INVALIDATE;
+
+   if (CHIP >= A7XX) {
+      done_flushes |= TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
+                      TU_CMD_FLAG_CCU_INVALIDATE_DEPTH;
+   }
+
+   cmd->state.cache.pending_flush_bits &= ~done_flushes;
 
    tu6_init_static_regs<CHIP>(cmd->device, cs);
    tu_init_hw_rp<CHIP>(cs);
