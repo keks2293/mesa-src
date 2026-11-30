@@ -5098,6 +5098,25 @@ tu_clear_gmem_attachments(struct tu_cmd_buffer *cmd,
                       A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(tu_msaa_samples(att->samples)));
 
       enum pipe_format format = vk_format_to_pipe_format(att->format);
+      VkImageAspectFlags mask = attachments[j].aspectMask;
+      uint32_t buffer_id = 0, depth_buffer_id = 0, stencil_buffer_id = 0;
+
+      /* The aspect mask and the resolve-group buffer IDs depend only on the
+       * attachment, not on the rect or layer.  Resolve them once here so the
+       * inner loops only emit clear packets.  The order of first-use still
+       * matches the old loop nesting.
+       */
+      if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+         if (mask & VK_IMAGE_ASPECT_DEPTH_BIT)
+            depth_buffer_id =
+               tu_resolve_group_include_buffer<CHIP>(&resolve_group, VK_FORMAT_D32_SFLOAT);
+         if (mask & VK_IMAGE_ASPECT_STENCIL_BIT)
+            stencil_buffer_id =
+               tu_resolve_group_include_buffer<CHIP>(&resolve_group, VK_FORMAT_S8_UINT);
+      } else {
+         buffer_id = tu_resolve_group_include_buffer<CHIP>(&resolve_group, att->format);
+      }
+      uint8_t write_mask = aspect_write_mask(format, mask);
 
       for (unsigned i = 0; i < rect_count; i++) {
          unsigned x1 = rects[i].rect.offset.x;
@@ -5134,23 +5153,17 @@ tu_clear_gmem_attachments(struct tu_cmd_buffer *cmd,
                                             fdm_apply_gmem_clear_coords, state);
             }
 
-            VkImageAspectFlags mask = attachments[j].aspectMask;
             if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-               if (mask & VK_IMAGE_ASPECT_DEPTH_BIT) {
-                  uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(&resolve_group, VK_FORMAT_D32_SFLOAT);
-                  clear_gmem_attachment<CHIP>(cmd, cs, buffer_id, PIPE_FORMAT_Z32_FLOAT, 0xf,
+               if (mask & VK_IMAGE_ASPECT_DEPTH_BIT)
+                  clear_gmem_attachment<CHIP>(cmd, cs, depth_buffer_id, PIPE_FORMAT_Z32_FLOAT, 0xf,
                                               tu_attachment_gmem_offset(cmd, att, layer),
                                               &attachments[j].clearValue);
-               }
-               if (mask & VK_IMAGE_ASPECT_STENCIL_BIT) {
-                  uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(&resolve_group, VK_FORMAT_S8_UINT);
-                  clear_gmem_attachment<CHIP>(cmd, cs, buffer_id, PIPE_FORMAT_S8_UINT, 0xf,
+               if (mask & VK_IMAGE_ASPECT_STENCIL_BIT)
+                  clear_gmem_attachment<CHIP>(cmd, cs, stencil_buffer_id, PIPE_FORMAT_S8_UINT, 0xf,
                                               tu_attachment_gmem_offset_stencil(cmd, att, layer),
                                               &attachments[j].clearValue);
-               }
             } else {
-               uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(&resolve_group, att->format);
-               clear_gmem_attachment<CHIP>(cmd, cs, buffer_id, format, aspect_write_mask(format, mask),
+               clear_gmem_attachment<CHIP>(cmd, cs, buffer_id, format, write_mask,
                                            tu_attachment_gmem_offset(cmd, att, layer),
                                            &attachments[j].clearValue);
             }
