@@ -6042,6 +6042,22 @@ TU_GENX(tu_load_gmem_attachment);
 
 template <chip CHIP>
 static void
+tu_emit_gmem_store_sync(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   /* sync GMEM writes with CACHE. */
+   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+   if (CHIP >= A7XX)
+      /* On A7XX, we need to wait for any CP_EVENT_WRITE::BLIT operations
+       * arising from GMEM load/clears to land before we can continue.
+       */
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
+
+   /* Wait for cache event to land */
+   tu_cs_emit_wfi(cs);
+}
+
+template <chip CHIP>
+static void
 store_cp_blit(struct tu_cmd_buffer *cmd,
               struct tu_cs *cs,
               const struct tu_image_view *src_iview,
@@ -6052,7 +6068,8 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
               enum pipe_format dst_format,
               uint32_t layer,
               uint32_t gmem_offset,
-              uint32_t cpp)
+              uint32_t cpp,
+              bool emit_sync)
 {
    const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst_iview, separate_stencil);
 
@@ -6113,16 +6130,8 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
                    TPL1_A2D_SRC_TEXTURE_BASE(CHIP, .qword = va),
                    TPL1_A2D_SRC_TEXTURE_PITCH(CHIP, .pitch = cmd->state.tiling->tile0.width * cpp));
 
-   /* sync GMEM writes with CACHE. */
-   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
-   if (CHIP >= A7XX)
-      /* On A7XX, we need to wait for any CP_EVENT_WRITE::BLIT operations
-       * arising from GMEM load/clears to land before we can continue.
-       */
-      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
-
-   /* Wait for cache event to land */
-   tu_cs_emit_wfi(cs);
+   if (emit_sync)
+      tu_emit_gmem_store_sync<CHIP>(cmd, cs);
 
    r2d_run(cmd, cs);
 
@@ -6577,6 +6586,12 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
          }
       }
 
+      /* The GMEM writes and GMEM load/clear blits are the same for every
+       * layer, so wait for them once before the layer loop instead of once
+       * per store_cp_blit() call.
+       */
+      tu_emit_gmem_store_sync<CHIP>(cmd, cs);
+
       for_each_layer (i, layer_mask, layers) {
          if (per_layer_render_area) {
             const VkRect2D *render_area = &cmd->state.render_areas[i];
@@ -6613,11 +6628,13 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
          }
          if (store_common) {
             store_cp_blit<CHIP>(cmd, cs, src_iview, dst_iview, src->samples, false, src_format,
-                          dst_format, i, tu_attachment_gmem_offset(cmd, src, i), src->cpp);
+                          dst_format, i, tu_attachment_gmem_offset(cmd, src, i), src->cpp,
+                          false);
          }
          if (store_separate_stencil) {
             store_cp_blit<CHIP>(cmd, cs, src_iview, dst_iview, src->samples, true, PIPE_FORMAT_S8_UINT,
-                          PIPE_FORMAT_S8_UINT, i, tu_attachment_gmem_offset_stencil(cmd, src, i), src->samples);
+                          PIPE_FORMAT_S8_UINT, i, tu_attachment_gmem_offset_stencil(cmd, src, i), src->samples,
+                          false);
          }
       }
    }
