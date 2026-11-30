@@ -2398,20 +2398,16 @@ event_blit_run(struct tu_cmd_buffer *cmd,
 }
 
 static void
-tu7_generic_layer_clear(struct tu_cmd_buffer *cmd,
-                        struct tu_cs *cs,
-                        uint32_t buffer_id,
-                        enum pipe_format format,
-                        uint8_t clear_mask,
-                        bool separate_stencil,
-                        uint32_t layer,
-                        const VkClearValue *value,
-                        uint32_t a)
+tu7_generic_layer_clear_setup(struct tu_cmd_buffer *cmd,
+                              struct tu_cs *cs,
+                              uint32_t buffer_id,
+                              enum pipe_format format,
+                              uint8_t clear_mask,
+                              const VkClearValue *value,
+                              uint32_t a)
 {
    const struct tu_render_pass_attachment *att =
       &cmd->state.pass->attachments[a];
-   const struct tu_image_view *iview = cmd->state.attachments[a];
-   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
 
    uint32_t clear_vals[4] = {};
    pack_blit_event_clear_value(value, format, clear_vals);
@@ -2420,6 +2416,30 @@ tu7_generic_layer_clear(struct tu_cmd_buffer *cmd,
    tu_cs_emit_array(cs, clear_vals, 4);
 
    event_blit_setup(cs, buffer_id, att, BLIT_EVENT_CLEAR, clear_mask);
+}
+
+static void
+tu7_generic_layer_clear(struct tu_cmd_buffer *cmd,
+                        struct tu_cs *cs,
+                        uint32_t buffer_id,
+                        enum pipe_format format,
+                        uint8_t clear_mask,
+                        bool separate_stencil,
+                        uint32_t layer,
+                        const VkClearValue *value,
+                        uint32_t a,
+                        bool emit_setup)
+{
+   const struct tu_render_pass_attachment *att =
+      &cmd->state.pass->attachments[a];
+   const struct tu_image_view *iview = cmd->state.attachments[a];
+   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+
+   if (emit_setup) {
+      tu7_generic_layer_clear_setup(cmd, cs, buffer_id, format, clear_mask,
+                                    value, a);
+   }
+
    event_blit_run<A7XX>(cmd, cs, att, fdl_view, layer, separate_stencil);
 }
 
@@ -5357,6 +5377,16 @@ tu7_clear_attachment_generic_single_rect(
 
    auto value = &clear_att->clearValue;
 
+   /* Clear color and event setup are the same for every layer of a
+    * single-plane attachment.  D32S8 keeps them per layer because depth and
+    * stencil use different setup in the same layer loop.
+    */
+   if (!clear_state->separate_depth_stencil) {
+      tu7_generic_layer_clear_setup(cmd, cs, clear_state->buffer_id,
+                                    clear_state->format,
+                                    clear_state->clear_mask, value, a);
+   }
+
    for_each_layer(i, subpass->multiview_mask, rect->layerCount) {
       uint32_t layer = i + rect->baseArrayLayer;
 
@@ -5376,18 +5406,18 @@ tu7_clear_attachment_generic_single_rect(
             tu7_generic_layer_clear(cmd, cs, clear_state->buffer_id,
                                     PIPE_FORMAT_Z32_FLOAT,
                                     clear_state->clear_mask, false, layer,
-                                    value, a);
+                                    value, a, true);
          }
          if (clear_att->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
             tu7_generic_layer_clear(cmd, cs, clear_state->stencil_buffer_id,
                                     PIPE_FORMAT_S8_UINT,
                                     clear_state->clear_mask, true, layer,
-                                    value, a);
+                                    value, a, true);
          }
       } else {
          tu7_generic_layer_clear(cmd, cs, clear_state->buffer_id,
                                  clear_state->format, clear_state->clear_mask,
-                                 false, layer, value, a);
+                                 false, layer, value, a, false);
       }
    }
 
@@ -5645,6 +5675,14 @@ tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
 
    struct tu7_generic_clear_state clear_state =
       tu7_generic_clear_state_init(resolve_group, att, att->clear_mask);
+
+   /* As above, single-plane clear setup is layer-invariant. */
+   if (!clear_state.separate_depth_stencil) {
+      tu7_generic_layer_clear_setup(cmd, cs, clear_state.buffer_id,
+                                    clear_state.format, clear_state.clear_mask,
+                                    value, a);
+   }
+
    for_each_layer(i, att->used_views, cmd->state.framebuffer->layers) {
       uint32_t layer = i;
       if (cmd->state.fdm_enabled) {
@@ -5664,18 +5702,18 @@ tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
             tu7_generic_layer_clear(cmd, cs, clear_state.buffer_id,
                                     PIPE_FORMAT_Z32_FLOAT,
                                     clear_state.clear_mask, false, layer,
-                                    value, a);
+                                    value, a, true);
          }
          if (att->clear_mask & VK_IMAGE_ASPECT_STENCIL_BIT) {
             tu7_generic_layer_clear(cmd, cs, clear_state.stencil_buffer_id,
                                     PIPE_FORMAT_S8_UINT,
                                     clear_state.clear_mask, true, layer,
-                                    value, a);
+                                    value, a, true);
          }
       } else {
          tu7_generic_layer_clear(cmd, cs, clear_state.buffer_id,
                                  clear_state.format, clear_state.clear_mask,
-                                 false, layer, value, a);
+                                 false, layer, value, a, false);
       }
    }
 
