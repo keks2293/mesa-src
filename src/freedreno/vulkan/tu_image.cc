@@ -578,6 +578,7 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
                   fmt_list ? "present" : "missing");
             }
             ubwc_enabled = false;
+            force_linear_tile = true;
          } else if (!mutable_ubwc_fc) {
             if (ubwc_enabled) {
                if (fmt_list && fmt_list->viewFormatCount == 2) {
