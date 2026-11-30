@@ -5076,57 +5076,90 @@ tu_clear_gmem_attachments(struct tu_cmd_buffer *cmd,
    const struct tu_subpass *subpass = cmd->state.subpass;
    struct tu_cs *cs = &cmd->draw_cs;
 
-   if (rect_count > 1)
-      perf_debug(cmd->device, "TODO: Swap tu_clear_gmem_attachments() loop for smaller command stream");
-
    struct tu_resolve_group resolve_group = {};
 
    if (cmd->state.fdm_enabled)
       tu_cs_set_writeable(cs, true);
 
-   for (unsigned i = 0; i < rect_count; i++) {
-      unsigned x1 = rects[i].rect.offset.x;
-      unsigned y1 = rects[i].rect.offset.y;
-      unsigned x2 = x1 + rects[i].rect.extent.width - 1;
-      unsigned y2 = y1 + rects[i].rect.extent.height - 1;
+   for (unsigned j = 0; j < attachment_count; j++) {
+      uint32_t a;
+      if (attachments[j].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+         a = subpass->color_attachments[attachments[j].colorAttachment].attachment;
+      else
+         a = subpass->depth_stencil_attachment.attachment;
 
-      const VkRect2D *fdm_rect = NULL;
-      if (cmd->state.fdm_enabled) {
-         if (!subpass->multiview_mask && !cmd->state.fdm_per_layer) {
-            struct apply_gmem_clear_coords_state state = {
-               .view = 0,
-               .rect = rects[i].rect,
-            };
-            tu_create_fdm_bin_patchpoint(cmd, cs, 3, TU_FDM_SKIP_BINNING,
-                                         fdm_apply_gmem_clear_coords, state);
+      if (a == VK_ATTACHMENT_UNUSED)
+         continue;
+
+      const struct tu_render_pass_attachment *att = &cmd->state.pass->attachments[a];
+      trace_start_gmem_clear(&cmd->rp_trace, cs, cmd, att->format, att->samples);
+
+      tu_cs_emit_regs(cs,
+                      A6XX_RB_RESOLVE_GMEM_BUFFER_INFO(tu_msaa_samples(att->samples)));
+
+      enum pipe_format format = vk_format_to_pipe_format(att->format);
+
+      for (unsigned i = 0; i < rect_count; i++) {
+         unsigned x1 = rects[i].rect.offset.x;
+         unsigned y1 = rects[i].rect.offset.y;
+         unsigned x2 = x1 + rects[i].rect.extent.width - 1;
+         unsigned y2 = y1 + rects[i].rect.extent.height - 1;
+
+         const VkRect2D *fdm_rect = NULL;
+         if (cmd->state.fdm_enabled) {
+            if (!subpass->multiview_mask && !cmd->state.fdm_per_layer) {
+               struct apply_gmem_clear_coords_state state = {
+                  .view = 0,
+                  .rect = rects[i].rect,
+               };
+               tu_create_fdm_bin_patchpoint(cmd, cs, 3, TU_FDM_SKIP_BINNING,
+                                            fdm_apply_gmem_clear_coords, state);
+            } else {
+               fdm_rect = &rects[i].rect;
+            }
          } else {
-            /* We need to patch the clear rectangle for each view. */
-            fdm_rect = &rects[i].rect;
+            tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_CNTL_1, 2);
+            tu_cs_emit(cs, A6XX_RB_RESOLVE_CNTL_1_X(x1) | A6XX_RB_RESOLVE_CNTL_1_Y(y1));
+            tu_cs_emit(cs, A6XX_RB_RESOLVE_CNTL_2_X(x2) | A6XX_RB_RESOLVE_CNTL_2_Y(y2));
          }
-      } else {
-         tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_CNTL_1, 2);
-         tu_cs_emit(cs, A6XX_RB_RESOLVE_CNTL_1_X(x1) | A6XX_RB_RESOLVE_CNTL_1_Y(y1));
-         tu_cs_emit(cs, A6XX_RB_RESOLVE_CNTL_2_X(x2) | A6XX_RB_RESOLVE_CNTL_2_Y(y2));
+
+         for_each_layer(l, subpass->multiview_mask, rects[i].layerCount) {
+            uint32_t layer = l + rects[i].baseArrayLayer;
+            if (fdm_rect) {
+               struct apply_gmem_clear_coords_state state = {
+                  .view = layer,
+                  .rect = cmd->state.fdm_per_layer ? cmd->state.render_areas[layer] : *fdm_rect,
+               };
+               tu_create_fdm_bin_patchpoint(cmd, cs, 3, TU_FDM_SKIP_BINNING,
+                                            fdm_apply_gmem_clear_coords, state);
+            }
+
+            VkImageAspectFlags mask = attachments[j].aspectMask;
+            if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+               if (mask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                  uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(&resolve_group, VK_FORMAT_D32_SFLOAT);
+                  clear_gmem_attachment<CHIP>(cmd, cs, buffer_id, PIPE_FORMAT_Z32_FLOAT, 0xf,
+                                              tu_attachment_gmem_offset(cmd, att, layer),
+                                              &attachments[j].clearValue);
+               }
+               if (mask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+                  uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(&resolve_group, VK_FORMAT_S8_UINT);
+                  clear_gmem_attachment<CHIP>(cmd, cs, buffer_id, PIPE_FORMAT_S8_UINT, 0xf,
+                                              tu_attachment_gmem_offset_stencil(cmd, att, layer),
+                                              &attachments[j].clearValue);
+               }
+            } else {
+               uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(&resolve_group, att->format);
+               clear_gmem_attachment<CHIP>(cmd, cs, buffer_id, format, aspect_write_mask(format, mask),
+                                           tu_attachment_gmem_offset(cmd, att, layer),
+                                           &attachments[j].clearValue);
+            }
+         }
       }
 
-      for (unsigned j = 0; j < attachment_count; j++) {
-         uint32_t a;
-         if (attachments[j].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
-            a = subpass->color_attachments[attachments[j].colorAttachment].attachment;
-         else
-            a = subpass->depth_stencil_attachment.attachment;
-
-         if (a == VK_ATTACHMENT_UNUSED)
-               continue;
-
-         tu_emit_clear_gmem_attachment<CHIP>(cmd, cs, &resolve_group, a,
-                                       rects[i].baseArrayLayer,
-                                       rects[i].layerCount,
-                                       subpass->multiview_mask, false,
-                                       attachments[j].aspectMask,
-                                       &attachments[j].clearValue,
-                                       fdm_rect);
-      }
+      tu_flush_for_access<CHIP>(&cmd->state.renderpass_cache,
+                                TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
+      trace_end_gmem_clear(&cmd->rp_trace, cs);
    }
 
    tu_emit_resolve_group<CHIP>(cmd, cs, &resolve_group);
