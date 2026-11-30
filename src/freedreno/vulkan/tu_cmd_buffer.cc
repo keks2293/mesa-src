@@ -6734,7 +6734,18 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
 
       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
    }
-   cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
+   /* A secondary can change any bound state and can disable all draw-state
+    * groups.  The primary's shadow state is unchanged, so force a full
+    * draw-state reload, but keep whatever the primary already had pending.
+    * The secondary's dirty mask is cleared at each draw/dispatch and therefore
+    * does not describe the state emitted into its command stream.
+    */
+   cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE |
+                       TU_CMD_DIRTY_COMPUTE_DESC_SETS |
+                       TU_CMD_DIRTY_PROGRAM |
+                       TU_CMD_DIRTY_TES | TU_CMD_DIRTY_TCS |
+                       TU_CMD_DIRTY_LRZ |
+                       TU_CMD_DIRTY_FS;
 
    if (!cmd->state.lrz.gpu_dir_tracking && cmd->state.pass) {
       /* After a secondary command buffer is executed, LRZ is not valid
