@@ -89,6 +89,28 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
                         bool cond_exec_allowed,
                         bool force_load);
 
+template <chip CHIP>
+void
+tu_emit_gmem_store_sync(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
+
+/* Returns true when a GMEM store can reach the slow CP_BLIT path which needs
+ * tu_emit_gmem_store_sync().  The second helper additionally reports whether
+ * that sync can be emitted once for the whole store batch instead.
+ */
+template <chip CHIP>
+bool
+tu_gmem_store_may_use_cp_blit(struct tu_cmd_buffer *cmd,
+                              uint32_t a,
+                              uint32_t gmem_a,
+                              bool cond_exec_allowed);
+
+template <chip CHIP>
+bool
+tu_gmem_store_sync_can_hoist(struct tu_cmd_buffer *cmd,
+                             uint32_t a,
+                             uint32_t gmem_a,
+                             bool cond_exec_allowed);
+
 /* note: gmem store can also resolve */
 template <chip CHIP>
 void
@@ -100,7 +122,8 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
                          uint32_t layers,
                          uint32_t layer_mask,
                          bool per_layer_render_area,
-                         bool cond_exec_allowed);
+                         bool cond_exec_allowed,
+                         bool emit_sync);
 
 void
 tu_choose_gmem_layout(struct tu_cmd_buffer *cmd);

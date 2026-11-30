@@ -6084,7 +6084,7 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
 TU_GENX(tu_load_gmem_attachment);
 
 template <chip CHIP>
-static void
+void
 tu_emit_gmem_store_sync(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
    /* sync GMEM writes with CACHE. */
@@ -6307,6 +6307,58 @@ tu_attachment_store_mismatched_mutability(struct tu_cmd_buffer *cmd, uint32_t a,
    return dst_iview->view.is_mutable != src_iview->view.is_mutable;
 }
 
+template <chip CHIP>
+static bool
+tu_gmem_store_use_fast_path(struct tu_cmd_buffer *cmd, uint32_t a,
+                            uint32_t gmem_a)
+{
+   struct tu_render_pass_attachment *dst = &cmd->state.pass->attachments[a];
+   struct tu_render_pass_attachment *src = &cmd->state.pass->attachments[gmem_a];
+
+   bool unaligned = tu_attachment_store_unaligned(cmd, a);
+   bool mismatched_mutability =
+      tu_attachment_store_mismatched_mutability(cmd, a, gmem_a);
+   bool resolve_d24s8_s8 =
+      src->format == VK_FORMAT_D24_UNORM_S8_UINT &&
+      dst->format == VK_FORMAT_S8_UINT;
+
+   return !unaligned && !mismatched_mutability && !resolve_d24s8_s8 &&
+          (a == gmem_a || blit_can_resolve(dst->format)) &&
+          (!cmd->state.pass->has_fdm || CHIP >= A7XX);
+}
+
+template <chip CHIP>
+bool
+tu_gmem_store_may_use_cp_blit(struct tu_cmd_buffer *cmd, uint32_t a,
+                              uint32_t gmem_a, bool cond_exec_allowed)
+{
+   struct tu_render_pass_attachment *dst = &cmd->state.pass->attachments[a];
+   struct tu_render_pass_attachment *src = &cmd->state.pass->attachments[gmem_a];
+
+   if (!dst->store && !dst->store_stencil)
+      return false;
+
+   /* MSAA stores go through store_3d_blit(), which emits its own sync. */
+   if (dst->samples > 1)
+      return false;
+
+   return !tu_gmem_store_use_fast_path<CHIP>(cmd, a, gmem_a) ||
+          (cond_exec_allowed && src->cond_store_allowed &&
+           cmd->state.pass->has_fdm);
+}
+
+template <chip CHIP>
+bool
+tu_gmem_store_sync_can_hoist(struct tu_cmd_buffer *cmd, uint32_t a,
+                             uint32_t gmem_a, bool cond_exec_allowed)
+{
+   struct tu_render_pass_attachment *src = &cmd->state.pass->attachments[gmem_a];
+
+   return CHIP >= A7XX && !cmd->state.pass->has_fdm &&
+          !(cond_exec_allowed && src->cond_store_allowed) &&
+          tu_gmem_store_may_use_cp_blit<CHIP>(cmd, a, gmem_a, cond_exec_allowed);
+}
+
 /* Choose the GMEM layout (use the CCU space or not) based on whether the
  * current attachments will need.  This has to happen at vkBeginRenderPass()
  * time because tu_attachment_store_unaligned() looks at the image views, which
@@ -6479,7 +6531,8 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
                          uint32_t layers,
                          uint32_t layer_mask,
                          bool per_layer_render_area,
-                         bool cond_exec_allowed)
+                         bool cond_exec_allowed,
+                         bool emit_sync)
 {
    struct tu_render_pass_attachment *dst = &cmd->state.pass->attachments[a];
    const struct tu_image_view *dst_iview = cmd->state.attachments[a];
@@ -6494,8 +6547,6 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
       return;
 
    bool unaligned = tu_attachment_store_unaligned(cmd, a);
-   bool mismatched_mutability =
-      tu_attachment_store_mismatched_mutability(cmd, a, gmem_a);
 
    /* D32_SFLOAT_S8_UINT is quite special format: it has two planes,
     * one for depth and other for stencil. When resolving a MSAA
@@ -6505,20 +6556,10 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
       src->format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
       dst->format == VK_FORMAT_S8_UINT;
 
-   /* The fast path doesn't support picking out the last component of a D24S8
-    * texture reinterpreted as RGBA8_UNORM.
-    */
-   bool resolve_d24s8_s8 =
-      src->format == VK_FORMAT_D24_UNORM_S8_UINT &&
-      dst->format == VK_FORMAT_S8_UINT;
-
    bool store_common = dst->store && !resolve_d32s8_s8;
    bool store_separate_stencil = dst->store_stencil || resolve_d32s8_s8;
 
-   bool use_fast_path = !unaligned && !mismatched_mutability &&
-                        !resolve_d24s8_s8 &&
-                        (a == gmem_a || blit_can_resolve(dst->format)) &&
-                        (!cmd->state.pass->has_fdm || CHIP >= A7XX);
+   bool use_fast_path = tu_gmem_store_use_fast_path<CHIP>(cmd, a, gmem_a);
 
    bool fast_path_conditional = use_fast_path && cmd->state.pass->has_fdm;
 
@@ -6631,9 +6672,11 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
 
       /* The GMEM writes and GMEM load/clear blits are the same for every
        * layer, so wait for them once before the layer loop instead of once
-       * per store_cp_blit() call.
+       * per store_cp_blit() call.  tu6_emit_gmem_stores() can hoist this
+       * further to once for the whole store batch.
        */
-      tu_emit_gmem_store_sync<CHIP>(cmd, cs);
+      if (emit_sync)
+         tu_emit_gmem_store_sync<CHIP>(cmd, cs);
 
       for_each_layer (i, layer_mask, layers) {
          if (per_layer_render_area) {
@@ -6692,6 +6735,9 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
    trace_end_gmem_store(&cmd->rp_trace, cs);
 }
 TU_GENX(tu_store_gmem_attachment);
+TU_GENX(tu_emit_gmem_store_sync);
+TU_GENX(tu_gmem_store_may_use_cp_blit);
+TU_GENX(tu_gmem_store_sync_can_hoist);
 
 template <chip CHIP>
 static void

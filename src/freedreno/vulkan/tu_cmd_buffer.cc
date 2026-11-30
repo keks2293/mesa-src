@@ -2024,7 +2024,8 @@ static void
 tu6_emit_gmem_resolves(struct tu_cmd_buffer *cmd,
                        const struct tu_subpass *subpass,
                        struct tu_resolve_group *resolve_group,
-                       struct tu_cs *cs)
+                       struct tu_cs *cs,
+                       bool emit_sync)
 {
    const struct tu_render_pass *pass = cmd->state.pass;
    const struct tu_framebuffer *fb = cmd->state.framebuffer;
@@ -2040,7 +2041,8 @@ tu6_emit_gmem_resolves(struct tu_cmd_buffer *cmd,
 
          tu_store_gmem_attachment<CHIP>(cmd, cs, resolve_group, a, gmem_a,
                                         fb->layers, subpass->multiview_mask,
-                                        per_layer_render_area, false);
+                                        per_layer_render_area, false,
+                                        emit_sync);
 
          if (pass->attachments[a].gmem) {
             /* check if the resolved attachment is needed by later subpasses,
@@ -2095,6 +2097,53 @@ tu6_emit_gmem_stores(struct tu_cmd_buffer *cmd,
 
    bool scissor_emitted = false;
 
+   /* The slow CP_BLIT store path waits for GMEM writes and load/clear blits
+    * before reading GMEM.  That wait is independent of the attachment, so emit
+    * it once for the whole batch when every slow store can share it.  Keep the
+    * per-store wait for FDM fast-path-conditional stores, conditional stores
+    * and MSAA stores, whose need for it is only known inside the store itself.
+    */
+   bool emit_gmem_store_sync = false;
+   if (CHIP >= A7XX && !cmd->state.pass->has_fdm) {
+      bool any_cp_blit_store = false;
+      bool all_can_hoist = true;
+
+      if (subpass->resolve_attachments) {
+         for (unsigned i = 0; i < subpass->resolve_count; i++) {
+            uint32_t a = subpass->resolve_attachments[i].attachment;
+            if (a == VK_ATTACHMENT_UNUSED)
+               continue;
+
+            uint32_t gmem_a = tu_subpass_get_attachment_to_resolve(subpass, i);
+            if (!tu_gmem_store_may_use_cp_blit<CHIP>(cmd, a, gmem_a, false))
+               continue;
+
+            any_cp_blit_store = true;
+            all_can_hoist &= tu_gmem_store_sync_can_hoist<CHIP>(cmd, a,
+                                                                gmem_a, false);
+         }
+      }
+
+      for (uint32_t a = 0; a < pass->attachment_count; ++a) {
+         const struct tu_render_pass_attachment *att = &pass->attachments[a];
+         if (!pass->attachments[a].gmem ||
+             att->last_subpass_idx != subpass_idx)
+            continue;
+
+         if (!tu_gmem_store_may_use_cp_blit<CHIP>(cmd, a, a,
+                                                  cond_exec_allowed))
+            continue;
+
+         any_cp_blit_store = true;
+         all_can_hoist &= tu_gmem_store_sync_can_hoist<CHIP>(cmd, a, a,
+                                                             cond_exec_allowed);
+      }
+
+      emit_gmem_store_sync = any_cp_blit_store && all_can_hoist;
+      if (emit_gmem_store_sync)
+         tu_emit_gmem_store_sync<CHIP>(cmd, cs);
+   }
+
    /* Resolve should happen before store in case BLIT_EVENT_STORE_AND_CLEAR is
     * used for a store.
     *
@@ -2108,7 +2157,8 @@ tu6_emit_gmem_stores(struct tu_cmd_buffer *cmd,
          tu6_emit_blit_scissor(cmd, cs, 0, true);
          scissor_emitted = true;
       }
-      tu6_emit_gmem_resolves<CHIP>(cmd, subpass, resolve_group, cs);
+      tu6_emit_gmem_resolves<CHIP>(cmd, subpass, resolve_group, cs,
+                                   !emit_gmem_store_sync);
    }
 
    for (uint32_t a = 0; a < pass->attachment_count; ++a) {
@@ -2121,7 +2171,8 @@ tu6_emit_gmem_stores(struct tu_cmd_buffer *cmd,
          }
          tu_store_gmem_attachment<CHIP>(cmd, cs, resolve_group, a, a,
                                   fb->layers, att->used_views,
-                                  per_layer_render_area, cond_exec_allowed);
+                                  per_layer_render_area, cond_exec_allowed,
+                                  !emit_gmem_store_sync);
       }
    }
 }
