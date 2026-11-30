@@ -3270,7 +3270,37 @@ tu_copy_image_to_buffer(struct tu_cmd_buffer *cmd,
       ops->src(cmd, cs, &src, i, VK_FILTER_NEAREST, dst_format);
 
       uint64_t dst_va = vk_buffer_address(&dst_buffer->vk, info->bufferOffset) + layer_size * i;
-      if ((dst_va & 63) || (pitch & 63)) {
+      if (copy_rot == ROTATE_0 && !(pitch & 63) && (dst_va & 63)) {
+         /* The 64-byte destination alignment offset is the same for every
+          * row when the pitch is 64-byte aligned, so one blit can cover the
+          * whole region.  Only the fallback below needs a blit per row.
+          */
+         uint32_t x = (dst_va & 63) / block_size;
+         uint32_t excess_width = 0;
+         /* With VA aligning we can go over the maximum copy size and will
+          * have to do an additional copy of the leftover.
+          */
+         if (x + extent.width > MAX_VIEWPORT_SIZE) {
+            excess_width = x + extent.width - MAX_VIEWPORT_SIZE;
+            assert(excess_width < 64 / block_size);
+         }
+         uint32_t clamped_width = extent.width - excess_width;
+
+         ops->dst_buffer(cs, dst_format, dst_va & ~63, pitch, src_format);
+         coords(ops, cmd, cs, (VkOffset3D) { x, 0, 0 }, offset,
+                (VkExtent3D) { clamped_width, extent.height, 1 });
+         ops->run(cmd, cs);
+
+         if (excess_width) {
+            uint64_t dst_va_overflow = dst_va + clamped_width * block_size;
+            assert((dst_va_overflow & 63) == 0);
+            ops->dst_buffer(cs, dst_format, dst_va_overflow, pitch, src_format);
+            coords(ops, cmd, cs, (VkOffset3D) { 0, 0, 0 },
+                   (VkOffset3D) { offset.x + clamped_width, offset.y, offset.z },
+                   (VkExtent3D) { excess_width, extent.height, 1 });
+            ops->run(cmd, cs);
+         }
+      } else if ((dst_va & 63) || (pitch & 63)) {
          for (uint32_t y = 0; y < extent.height; y++) {
             uint32_t x = (dst_va & 63) / block_size;
             uint32_t excess_width = 0;
