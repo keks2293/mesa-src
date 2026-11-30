@@ -2102,11 +2102,14 @@ tu6_emit_gmem_stores(struct tu_cmd_buffer *cmd,
     * it once for the whole batch when every slow store can share it.  Keep the
     * per-store wait for FDM fast-path-conditional stores, conditional stores
     * and MSAA stores, whose need for it is only known inside the store itself.
+    * A GMEM->GMEM resolve also loads into GMEM after the sync point, so keep
+    * the per-store wait when that can happen.
     */
    bool emit_gmem_store_sync = false;
    if (CHIP >= A7XX && !cmd->state.pass->has_fdm) {
       bool any_cp_blit_store = false;
       bool all_can_hoist = true;
+      bool late_gmem_load = false;
 
       if (subpass->resolve_attachments) {
          for (unsigned i = 0; i < subpass->resolve_count; i++) {
@@ -2115,6 +2118,9 @@ tu6_emit_gmem_stores(struct tu_cmd_buffer *cmd,
                continue;
 
             uint32_t gmem_a = tu_subpass_get_attachment_to_resolve(subpass, i);
+            if (pass->attachments[a].gmem)
+               late_gmem_load = true;
+
             if (!tu_gmem_store_may_use_cp_blit<CHIP>(cmd, a, gmem_a, false))
                continue;
 
@@ -2139,7 +2145,8 @@ tu6_emit_gmem_stores(struct tu_cmd_buffer *cmd,
                                                              cond_exec_allowed);
       }
 
-      emit_gmem_store_sync = any_cp_blit_store && all_can_hoist;
+      emit_gmem_store_sync = any_cp_blit_store && all_can_hoist &&
+                             !late_gmem_load;
       if (emit_gmem_store_sync)
          tu_emit_gmem_store_sync<CHIP>(cmd, cs);
    }
